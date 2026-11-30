@@ -114,6 +114,35 @@ def test_check():
         assert r.status == 400
 
 
+def test_peek():
+    with Upstream() as up, Proxy() as px:
+        urls = [up.url("/master.m3u8"), up.url("/stream.ts"), up.url("/page.html"), "ftp://nope"]
+        c = http.client.HTTPConnection("127.0.0.1", px.port, timeout=40)
+        c.request("POST", "/peek/prefetch", body=json.dumps({"urls": urls}),
+                  headers={"Content-Type": "application/json"})
+        j = json.loads(c.getresponse().read())
+        assert j["queued"] == 3 and j["cached"] == 0, j
+        # A direct request joins the in-flight grab and serves the clip.
+        r, body, _ = px.get("/peek?url=" + q(up.url("/master.m3u8")))
+        assert r.status == 200 and r.getheader("Content-Type") in ("video/webm", "image/gif"), r.status
+        assert len(body) > 1000 and (body[:4] == b"\x1aE\xdf\xa3" or body[:3] == b"GIF"), body[:8]
+        r, body, _ = px.get("/peek?url=" + q(up.url("/stream.ts")))
+        assert r.status == 200, body[:120]
+        r, body, _ = px.get("/peek?url=" + q(up.url("/page.html")))
+        j = json.loads(body)
+        assert r.status == 404 and j["kind"] == "html" and "web page" in j["note"], j
+        r, body, _ = px.get("/peek?url=" + q(up.url("/missing.m3u8")))
+        assert r.status == 404 and json.loads(body)["note"] == "HTTP 404", body
+        # Second wave: everything already grabbed is reported cached.
+        c = http.client.HTTPConnection("127.0.0.1", px.port, timeout=40)
+        c.request("POST", "/peek/prefetch", body=json.dumps({"urls": urls[:2]}),
+                  headers={"Content-Type": "application/json"})
+        j = json.loads(c.getresponse().read())
+        assert j["cached"] == 2 and j["queued"] == 0, j
+        r, body, _ = px.get("/peek?url=nonsense")
+        assert r.status == 400
+
+
 def _poll(px, bid, want, limit=35):
     deadline = time.time() + limit
     while time.time() < deadline:

@@ -32,15 +32,54 @@ SEGMENT_CAP = 1_500_000  # bytes of one segment: enough for the first keyframe
 SEGMENT_TIME = 10        # seconds for that download; a trickle gets decoded as-is
 UA = streams.UA
 
-_OUT = ["-frames:v", "1", "-vf", "scale=160:-2", "-q:v", "5"]
 # Protocol options (-user_agent, -rw_timeout) only exist for URL inputs; ffmpeg
 # aborts with "Option not found" if they are given for a pipe. Likewise the
 # hls demuxer options only exist when the input really is an HLS playlist.
 # -skip_frame nokey is a decoder option: it must come before -i too.
-_PIPE_IN = ["-skip_frame", "nokey", "-probesize", "2000000", "-analyzeduration", "2000000"]
-_URL_IN = _PIPE_IN + ["-user_agent", UA, "-rw_timeout", "8000000"]
-_HLS_IN = _URL_IN + ["-allowed_extensions", "ALL", "-extension_picky", "0",
-                     "-live_start_index", "-1"]
+_PROBE = ["-probesize", "2000000", "-analyzeduration", "2000000"]
+_URL_OPTS = ["-user_agent", UA, "-rw_timeout", "8000000"]
+_HLS_OPTS = ["-allowed_extensions", "ALL", "-extension_picky", "0",
+             "-live_start_index", "-1"]
+
+
+class Profile:
+    """What to make from a stream: a still (the grid thumbnail) or a short
+    muted clip (the hover peek). `pipe_in` are decoder/demuxer options that
+    go before -i; `out` the encoder options; `cap`/`time` bound the segment
+    download."""
+    def __init__(self, ext, pipe_in, out, cap, time):
+        self.ext, self.pipe_in, self.out, self.cap, self.time = ext, pipe_in, out, cap, time
+
+    def url_in(self):
+        return self.pipe_in + _URL_OPTS
+
+    def hls_in(self):
+        return self.url_in() + _HLS_OPTS
+
+
+STILL = Profile(".jpg", ["-skip_frame", "nokey"] + _PROBE,
+                ["-frames:v", "1", "-vf", "scale=160:-2", "-q:v", "5"],
+                SEGMENT_CAP, SEGMENT_TIME)
+
+PEEK_SECONDS = 3
+PEEK_FPS = 5
+PEEK_WIDTH = 480
+_PEEK_VF = f"fps={PEEK_FPS},scale={PEEK_WIDTH}:-2"
+
+
+def _peek_profile() -> Profile:
+    """A 3 s muted VP9 clip when this ffmpeg has libvpx-vp9 (the bridge needs
+    it anyway), else an animated GIF. A clip needs real frames, so no
+    -skip_frame, and a bigger slice of the segment than one keyframe."""
+    if "libvpx-vp9" in streams.encoders():
+        out = ["-t", str(PEEK_SECONDS), "-an", "-vf", _PEEK_VF, "-c:v", "libvpx-vp9",
+               "-deadline", "realtime", "-cpu-used", "8", "-crf", "34", "-b:v", "0",
+               "-row-mt", "1", "-f", "webm"]
+        ext = ".webm"
+    else:
+        out = ["-t", str(PEEK_SECONDS), "-an", "-vf", _PEEK_VF, "-loop", "0", "-f", "gif"]
+        ext = ".gif"
+    return Profile(ext, _PROBE, out, 3_000_000, SEGMENT_TIME)
 
 
 def _ffmpeg() -> str:
@@ -67,10 +106,16 @@ def thumb_data_uri(url: str) -> str:
         return "data:image/jpeg;base64," + base64.b64encode(f.read()).decode()
 
 
-def _decode(in_args: list, out: str, timeout: float, stdin: bytes = None):
-    """Run ffmpeg to write one frame to `out`. Returns (ok, error_text)."""
-    tmp = out + ".tmp.jpg"
-    cmd = [_ffmpeg(), "-y", "-loglevel", "error", *in_args, *_OUT, tmp]
+def peek_path(url: str) -> str:
+    """The hover clip for url (extension depends on the ffmpeg build)."""
+    return os.path.join(THUMBS_DIR, hashlib.md5(url.encode()).hexdigest() + _peek_profile().ext)
+
+
+def _decode(in_args: list, out: str, timeout: float, stdin: bytes = None,
+            prof: Profile = STILL):
+    """Run ffmpeg to write prof's output to `out`. Returns (ok, error_text)."""
+    tmp = out + ".tmp" + prof.ext
+    cmd = [_ffmpeg(), "-y", "-loglevel", "error", *in_args, *prof.out, tmp]
     if stdin is None:
         cmd.insert(1, "-nostdin")
     try:
@@ -97,7 +142,7 @@ def _fetch(url: str, cap: int, max_time: float = None):
         return None, streams.describe_error(e)
 
 
-def _grab_hls(f, out: str, timeout: float) -> dict:
+def _grab_hls(f, out: str, timeout: float, prof: Profile = STILL) -> dict:
     text, murl, note = streams.decode_text(f.body), f.final_url, "media playlist"
     if "#EXT-X-STREAM-INF" in text:
         vurl = streams.pick_variant(text, f.final_url)
@@ -120,30 +165,31 @@ def _grab_hls(f, out: str, timeout: float) -> dict:
             fm, seg_err = _fetch(urllib.parse.urljoin(murl, m["map"]), 2_000_000)
             data = fm.body if fm else b""
         if not seg_err:
-            fs, seg_err = _fetch(urllib.parse.urljoin(murl, seg), SEGMENT_CAP, SEGMENT_TIME)
+            fs, seg_err = _fetch(urllib.parse.urljoin(murl, seg), prof.cap, prof.time)
             if fs:
                 data += fs.body
         if data and not seg_err:
-            ok, err = _decode(_PIPE_IN + ["-i", "pipe:0"], out, timeout, stdin=data)
+            ok, err = _decode(prof.pipe_in + ["-i", "pipe:0"], out, timeout, stdin=data, prof=prof)
             if ok:
                 return {"ok": True, "note": f"{note}, segment"}
             seg_err = err or "no decodable frame in segment"
         elif seg_err:
             seg_err = f"segment: {seg_err}"
     # Keys, byte ranges, odd containers: let ffmpeg's own HLS demuxer handle it.
-    ok, err = _decode(_HLS_IN + ["-i", murl], out, timeout)
+    ok, err = _decode(prof.hls_in() + ["-i", murl], out, timeout, prof=prof)
     if ok:
         return {"ok": True, "note": f"{note}, ffmpeg"}
     return {"ok": False, "note": err or seg_err or "ffmpeg produced no frame"}
 
 
-def grab(url: str, timeout: float = TIMEOUT) -> dict:
-    """Capture one frame of `url` to thumb_path(url).
+def grab(url: str, timeout: float = TIMEOUT, prof: Profile = STILL, out: str = None) -> dict:
+    """Capture one frame of `url` to thumb_path(url) (or, with the peek
+    profile, a short clip to `out`).
     Returns {"ok": bool, "kind": str, "note": str} — note says which path
     worked, or why none did. Never raises for a bad stream (only for a
     missing ffmpeg)."""
     os.makedirs(THUMBS_DIR, exist_ok=True)
-    out = thumb_path(url)
+    out = out or thumb_path(url)
     f, err = _fetch(url, 8192)
     if f is None:
         return {"ok": False, "kind": "dead", "note": err}
@@ -153,17 +199,23 @@ def grab(url: str, timeout: float = TIMEOUT) -> dict:
             f, err = _fetch(url, 4_000_000)
             if f is None:
                 return {"ok": False, "kind": kind, "note": err}
-        return {"kind": kind, **_grab_hls(f, out, timeout)}
+        return {"kind": kind, **_grab_hls(f, out, timeout, prof)}
     if kind not in streams.ALIVE_KINDS:
         return {"ok": False, "kind": kind,
                 "note": f"serves {streams.KIND_LABEL.get(kind, kind)}, not a stream"}
     if kind in ("ts", "mp4"):
-        fb, err = _fetch(url, SEGMENT_CAP * 2, SEGMENT_TIME)
+        fb, err = _fetch(url, prof.cap * 2, prof.time)
         if fb is not None:
-            ok, err = _decode(_PIPE_IN + ["-i", "pipe:0"], out, timeout, stdin=fb.body)
+            ok, err = _decode(prof.pipe_in + ["-i", "pipe:0"], out, timeout, stdin=fb.body, prof=prof)
             if ok:
                 return {"ok": True, "kind": kind, "note": "raw bytes"}
-    ok, err2 = _decode(_URL_IN + ["-i", url], out, timeout)
+    ok, err2 = _decode(prof.url_in() + ["-i", url], out, timeout, prof=prof)
     if ok:
         return {"ok": True, "kind": kind, "note": "ffmpeg on url"}
     return {"ok": False, "kind": kind, "note": err2 or err or "ffmpeg produced no frame"}
+
+
+def peek(url: str, timeout: float = TIMEOUT + 6) -> dict:
+    """Grab a PEEK_SECONDS muted clip of `url` to peek_path(url), for the
+    hover preview. Same fast path and fallbacks as grab()."""
+    return grab(url, timeout, _peek_profile(), peek_path(url))

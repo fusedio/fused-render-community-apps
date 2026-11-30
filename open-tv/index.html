@@ -185,6 +185,40 @@
   }
   .star:hover { color: #e3c341; }
   .star.faved { color: #e3c341; }
+  /* Hover peek: a short muted clip of the channel, beside the list. */
+  #peek {
+    display: none;
+    position: fixed;
+    width: 480px;
+    background: #15171b;
+    border: 1px solid #3a3d44;
+    border-radius: 8px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6);
+    z-index: 20;
+    pointer-events: none;
+    overflow: hidden;
+  }
+  #peek.on { display: block; }
+  #peek .frame {
+    width: 480px;
+    height: 270px;
+    background: #0d0e10;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #peek video, #peek img { width: 480px; height: 270px; object-fit: contain; display: none; }
+  #peek video.on, #peek img.on { display: block; }
+  #peek .cap {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+  #peek .cap .n { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #peek .cap .s { color: #9aa0a6; white-space: nowrap; flex-shrink: 0; }
+  #peek .cap .s.err { color: #ff7b72; }
 </style>
 </head>
 <body>
@@ -207,6 +241,10 @@
       <div id="health-progress"><div class="fill"></div></div>
       <div id="health-summary">Health: <span class="pct">100%</span></div>
     </div>
+  </div>
+  <div id="peek">
+    <div class="frame"><video muted autoplay loop playsinline></video><img alt=""></div>
+    <div class="cap"><span class="n"></span><span class="s"></span></div>
   </div>
 
   <script>
@@ -705,12 +743,175 @@
           row.appendChild(wrap);
         }
         row.addEventListener("click", () => play(ch, row));
+        row.dataset.url = ch.url;
+        row.addEventListener("mouseenter", () => peekHover(ch, row));
+        row.addEventListener("mouseleave", () => peekLeave(row));
         frag.appendChild(row);
       }
       listEl.appendChild(frag);
+      schedulePeekPrefetch();
     }
 
     searchEl.addEventListener("input", () => render(searchEl.value));
+
+    // ---------------------------------------------------------- hover peeks
+    // A short muted clip of each channel, shown beside the list on hover.
+    // The proxy makes clips on demand (/peek) and in waves for the rows on
+    // screen (/peek/prefetch, after scrolling settles), so hovering a row
+    // that has been on screen for a few seconds is instant.
+
+    const PEEK_TTL = 5 * 60 * 1000;   // matches the proxy's clip freshness
+    const peekEl = document.getElementById("peek");
+    const peekVideo = peekEl.querySelector("video");
+    const peekImg = peekEl.querySelector("img");
+    const peekName = peekEl.querySelector(".cap .n");
+    const peekState = peekEl.querySelector(".cap .s");
+    const peekMap = new Map();       // url -> {state, src, type, note, t}
+    let peekEnabled = true;          // false once the proxy proves unreachable
+    let peekRow = null;              // the row whose popup is showing
+    let peekTimer = null;
+    let prefetchTimer = null;
+
+    function peekFresh(e) {
+      return e && Date.now() - e.t < PEEK_TTL;
+    }
+
+    async function peekFetch(url) {
+      const have = peekMap.get(url);
+      if (peekFresh(have) && have.state !== "pending") return have;
+      if (have && have.state === "pending" && have.p) return have.p;
+      const entry = { state: "pending", t: Date.now() };
+      entry.p = (async () => {
+        try {
+          if (!(await proxyUp()) && !(await ensureProxy())) {
+            peekEnabled = false;
+            throw new Error("proxy not running");
+          }
+          const r = await fetch(`${PROXY}/peek?url=${encodeURIComponent(url)}`, { cache: "no-store" });
+          if (r.ok) {
+            const blob = await r.blob();
+            const age = Number(r.headers.get("X-Peek-Age") || 0) * 1000;
+            Object.assign(entry, { state: "ok", src: URL.createObjectURL(blob),
+                                   type: r.headers.get("Content-Type") || "", t: Date.now() - age });
+          } else {
+            let note = `HTTP ${r.status}`;
+            try { note = (await r.json()).note || note; } catch {}
+            Object.assign(entry, { state: "fail", note, t: Date.now() });
+          }
+        } catch (e) {
+          Object.assign(entry, { state: "fail", note: e.message || "proxy unreachable", t: Date.now() });
+        }
+        delete entry.p;
+        return entry;
+      })();
+      peekMap.set(url, entry);
+      return entry.p;
+    }
+
+    function peekPlace(row) {
+      const r = row.getBoundingClientRect();
+      const list = listEl.getBoundingClientRect();
+      const h = peekEl.offsetHeight || 300;
+      const top = Math.max(8, Math.min(r.top, window.innerHeight - h - 8));
+      peekEl.style.left = `${Math.round(list.right + 8)}px`;
+      peekEl.style.top = `${Math.round(top)}px`;
+    }
+
+    function peekShow(entry, ch, row) {
+      if (peekRow !== row) return;
+      peekName.textContent = ch.name;
+      peekVideo.classList.remove("on");
+      peekImg.classList.remove("on");
+      peekState.className = "s";
+      if (entry.state === "ok") {
+        if (entry.type.startsWith("video/")) {
+          peekVideo.src = entry.src;
+          peekVideo.classList.add("on");
+          peekVideo.play().catch(() => {});
+        } else {
+          peekImg.src = entry.src;
+          peekImg.classList.add("on");
+        }
+        peekState.textContent = `${Math.round((Date.now() - entry.t) / 1000)}s ago`;
+      } else {
+        // Still thumbnail while the clip is on its way, or as the fallback.
+        const still = thumbMap.get(ch.url) || ch.thumb;
+        if (still) { peekImg.src = still; peekImg.classList.add("on"); }
+        if (entry.state === "pending") {
+          peekState.textContent = "fetching…";
+        } else {
+          peekState.textContent = entry.note || "no preview";
+          peekState.classList.add("err");
+        }
+      }
+      peekEl.classList.add("on");
+      peekPlace(row);
+    }
+
+    function peekHover(ch, row) {
+      if (!peekEnabled) return;
+      clearTimeout(peekTimer);
+      peekRow = row;
+      // A short rest before the popup, so sweeping down the list is quiet.
+      peekTimer = setTimeout(async () => {
+        if (peekRow !== row) return;
+        const have = peekMap.get(ch.url);
+        peekShow(peekFresh(have) ? have : { state: "pending" }, ch, row);
+        const entry = await peekFetch(ch.url);
+        peekShow(entry, ch, row);
+      }, 150);
+    }
+
+    function peekLeave(row) {
+      clearTimeout(peekTimer);
+      if (peekRow !== row) return;
+      peekRow = null;
+      peekEl.classList.remove("on");
+      peekVideo.pause();
+      peekVideo.removeAttribute("src");
+      peekVideo.load();
+      peekImg.removeAttribute("src");
+    }
+
+    function visibleRows() {
+      const list = listEl.getBoundingClientRect();
+      const out = [];
+      for (const row of listEl.children) {
+        const r = row.getBoundingClientRect();
+        if (r.bottom >= list.top && r.top <= list.bottom && row.dataset.url) out.push(row.dataset.url);
+      }
+      return out;
+    }
+
+    function schedulePeekPrefetch() {
+      clearTimeout(prefetchTimer);
+      prefetchTimer = setTimeout(peekPrefetch, 400);
+    }
+
+    async function peekPrefetch() {
+      if (!peekEnabled || bridgeId) return;  // don't starve a running bridge
+      const urls = visibleRows().filter(u => {
+        const e = peekMap.get(u);
+        if (!e) return true;
+        if (e.state === "pending") return Date.now() - e.t > 60 * 1000;
+        return !peekFresh(e);
+      });
+      if (!urls.length) return;
+      const now = Date.now();
+      for (const u of urls) peekMap.set(u, { state: "pending", t: now, prefetched: true });
+      try {
+        if (!(await proxyUp()) && !(await ensureProxy())) { peekEnabled = false; return; }
+        await fetch(`${PROXY}/peek/prefetch`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ urls }), cache: "no-store",
+        });
+      } catch (e) {
+        for (const u of urls) if (peekMap.get(u)?.prefetched) peekMap.delete(u);
+      }
+    }
+
+    listEl.addEventListener("scroll", schedulePeekPrefetch, { passive: true });
+    window.addEventListener("resize", schedulePeekPrefetch);
 
     // ------------------------------------------------------- background jobs
 

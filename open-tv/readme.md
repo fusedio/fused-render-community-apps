@@ -32,6 +32,12 @@ actually on before you click.
    dot to see what it serves and the last error.
 5. **Get thumbnails** grabs one frame per channel (skipping channels that
    have never once responded) and shows them in the list.
+6. **Hover a channel** to see a 3-second muted clip of what it is showing
+   right now, in a popup beside the list. Whenever scrolling settles, the
+   rows on screen are grabbed in the background (20 at a time, about 5 s
+   for a screenful), so hovering a row that has been visible for a moment
+   is instant; a row still being fetched shows its thumbnail first and
+   swaps in the clip. Clips stay fresh for 5 minutes.
 
 Both background jobs run in a detached worker process, so you can keep
 watching — or close the page — while they finish, and cancel at any time.
@@ -110,6 +116,15 @@ MP4 are decoded from the bytes already fetched; DASH goes to ffmpeg by URL.
 Grabs run 24 at a time — the old 128 parallel ffmpeg processes starved each
 other into timeouts.
 
+The hover clips reuse the same path with a different ffmpeg output: up to
+3 MB of the segment, all frames (no keyframe skipping), 3 s at 5 fps and
+480 px wide as a muted VP9 WebM (animated GIF if the ffmpeg build lacks
+libvpx-vp9). They are made by the proxy daemon: `POST /peek/prefetch` with
+`{"urls": [...]}` queues the rows on screen in a 20-wide pool (a newer wave
+supersedes the queued, not-yet-started grabs of an older one), and
+`GET /peek?url=` serves the clip, joining the in-flight grab if there is one.
+`X-Peek-Age` says how old the clip is; a 404 carries the reason as JSON.
+
 ## Requirements
 
 - **Network access.** Playlists come from `iptv-org.github.io`, streams from
@@ -133,6 +148,7 @@ Everything it writes lives outside the app folder, under:
 ~/.fused-render/cache/open-tv/
 ├── playlists/       # cached .m3u files + category counts (24h TTL)
 ├── <md5>.jpg        # one thumbnail per channel URL
+├── <md5>.webm       # hover clip per channel URL (5 min TTL, regrabbed on hover)
 ├── favorites.json   # starred channels
 ├── health.parquet   # per-channel tries / fails / last result / kind / last error
 ├── runs/<run_id>/   # background job event logs

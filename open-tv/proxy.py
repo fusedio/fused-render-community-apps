@@ -57,6 +57,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import paths  # noqa: E402
 import streams  # noqa: E402
+import thumbnails  # noqa: E402
 
 PORT = 8787
 UPSTREAM_TIMEOUT = 8            # seconds to connect / per read
@@ -376,6 +377,100 @@ def stop_all_bridges():
         b.cleanup()
 
 
+# -------------------------------------------------------------- hover peeks
+# A short muted clip per channel for the hover popup. The page prefetches the
+# rows on screen (POST /peek/prefetch) in waves of PEEK_WORKERS; /peek?url=
+# then serves the clip from disk, or joins the in-flight grab for that url.
+# A newer prefetch supersedes the queued (not yet started) grabs of an older
+# one, so scrolling away wastes nothing that has not already begun.
+
+PEEK_WORKERS = 20
+PEEK_TTL = 300                   # seconds a clip stays fresh
+PEEK_WAIT = 40                   # seconds /peek waits for a grab
+
+_peek_pool = None
+_peek_lock = threading.Lock()
+_peek_inflight = {}              # url -> {"fut": Future, "gen": int | None}
+_peek_gen = 0                    # bumped by every prefetch wave
+
+
+def peek_fresh(url: str):
+    """Path of a fresh clip for url, or None."""
+    path = thumbnails.peek_path(url)
+    try:
+        if time.time() - os.path.getmtime(path) < PEEK_TTL:
+            return path
+    except OSError:
+        pass
+    return None
+
+
+def _peek_run(url: str, entry: dict):
+    with _peek_lock:
+        gen = entry["gen"]
+    if gen is not None and gen != _peek_gen:
+        return {"ok": False, "skipped": True, "note": "superseded"}
+    if peek_fresh(url):
+        return {"ok": True, "note": "cached"}
+    try:
+        r = thumbnails.peek(url)
+    except Exception as e:  # missing ffmpeg
+        r = {"ok": False, "note": str(e)[:200]}
+    log(f"peek {'ok' if r.get('ok') else 'FAIL'} {r.get('kind', '?')} {r.get('note', '')} {url}")
+    return r
+
+
+def peek_submit(url: str, gen=None):
+    """Future for url's clip; one grab per url at a time. gen=None means a
+    direct request that must run even after a newer prefetch wave."""
+    global _peek_pool
+    with _peek_lock:
+        if _peek_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _peek_pool = ThreadPoolExecutor(PEEK_WORKERS, thread_name_prefix="peek")
+        entry = _peek_inflight.get(url)
+        if entry is not None:
+            # Still queued or running: carry it into this wave (or pin it,
+            # for a direct request) instead of letting it skip itself.
+            if gen is None or entry["gen"] is not None:
+                entry["gen"] = gen
+            return entry["fut"]
+        entry = {"gen": gen}
+        entry["fut"] = fut = _peek_pool.submit(_peek_run, url, entry)
+        _peek_inflight[url] = entry
+
+        def _done(f, url=url, entry=entry):
+            with _peek_lock:
+                if _peek_inflight.get(url) is entry:
+                    del _peek_inflight[url]
+        fut.add_done_callback(_done)
+        return fut
+
+
+def peek_prefetch(urls: list) -> dict:
+    """Queue clips for the rows on screen. Returns counts."""
+    global _peek_gen
+    with _peek_lock:
+        _peek_gen += 1
+        gen = _peek_gen
+    cached = queued = 0
+    for url in urls[:PEEK_WORKERS * 3]:
+        if peek_fresh(url):
+            cached += 1
+        else:
+            peek_submit(url, gen)
+            queued += 1
+    return {"queued": queued, "cached": cached, "gen": gen}
+
+
+def peek_result(url: str) -> dict:
+    """Wait for url's clip. A grab skipped as superseded is rerun directly."""
+    r = peek_submit(url).result(PEEK_WAIT)
+    if r.get("skipped"):
+        r = peek_submit(url).result(PEEK_WAIT)
+    return r
+
+
 # ----------------------------------------------------------------- servers
 
 class Server(ThreadingHTTPServer):
@@ -400,9 +495,9 @@ class Handler(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
         self.send_header("Access-Control-Expose-Headers",
-                         "Content-Length, Content-Range, Accept-Ranges, Content-Type")
+                         "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Peek-Age")
 
     def _send(self, status, body: bytes, ctype="text/plain; charset=utf-8", extra=None):
         self.send_response(status)
@@ -443,6 +538,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._bridge_stop(qs)
             elif path.startswith("/bridge/"):
                 self._bridge_file(path)
+            elif path == "/peek":
+                self._peek(qs)
             elif path in ("/", "/health"):
                 self._json(200, {"ok": True, "pid": os.getpid(),
                                  "bridges": len([b for b in BRIDGES.values() if b.running])})
@@ -456,6 +553,49 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(500, {"error": f"{type(e).__name__}: {e}"})
             except Exception:
                 pass
+
+    def do_POST(self):
+        path = urllib.parse.urlsplit(self.path).path
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(min(n, 1 << 20)) if n else b""
+            if path == "/peek/prefetch":
+                try:
+                    urls = json.loads(body or b"{}").get("urls") or []
+                except (ValueError, AttributeError):
+                    urls = []
+                urls = [u for u in urls if isinstance(u, str) and u.startswith(("http://", "https://"))]
+                self._json(200, peek_prefetch(urls))
+            else:
+                self._json(404, {"error": "not found"})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            log(f"ERR {path}: {type(e).__name__}: {e}")
+            try:
+                self._json(500, {"error": f"{type(e).__name__}: {e}"})
+            except Exception:
+                pass
+
+    # /peek ----------------------------------------------------------------
+
+    def _peek(self, qs):
+        url = _url_param(qs)
+        if not url:
+            return self._json(400, {"error": "bad url"})
+        try:
+            r = peek_result(url)
+        except Exception as e:  # concurrent.futures.TimeoutError
+            return self._json(504, {"ok": False, "note": "peek timed out"})
+        path = peek_fresh(url)
+        if not r.get("ok") or not path:
+            return self._json(404, {"ok": False, "kind": r.get("kind", ""),
+                                    "note": r.get("note", "no clip")})
+        with open(path, "rb") as f:
+            data = f.read()
+        ctype = "video/webm" if path.endswith(".webm") else "image/gif"
+        age = max(0, int(time.time() - os.path.getmtime(path)))
+        self._send(200, data, ctype, {"Cache-Control": "no-store", "X-Peek-Age": str(age)})
 
     # /proxy ---------------------------------------------------------------
 
