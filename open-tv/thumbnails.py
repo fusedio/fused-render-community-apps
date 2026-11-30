@@ -26,6 +26,11 @@ import streams
 
 THUMBS_DIR = paths.CACHE_DIR
 
+# Set by the proxy to a semaphore: how many ffmpeg runs may be encoding at
+# once. Downloads are the slow part and may overlap freely; the encodes are
+# the CPU part, and a wave of them at once would stall a running bridge.
+ENCODE_GATE = None
+
 TIMEOUT = 12            # ffmpeg wall clock per attempt, seconds
 FETCH_TIMEOUT = 5       # per HTTP request
 SEGMENT_CAP = 1_500_000  # bytes of one segment: enough for the first keyframe
@@ -58,7 +63,7 @@ class Profile:
 
 
 STILL = Profile(".jpg", ["-skip_frame", "nokey"] + _PROBE,
-                ["-frames:v", "1", "-vf", "scale=160:-2", "-q:v", "5"],
+                ["-frames:v", "1", "-vf", "scale=160:-2", "-q:v", "5", "-strict", "unofficial"],
                 SEGMENT_CAP, SEGMENT_TIME)
 
 PEEK_SECONDS = 3
@@ -71,13 +76,15 @@ def _peek_profile() -> Profile:
     """A 3 s muted VP9 clip when this ffmpeg has libvpx-vp9 (the bridge needs
     it anyway), else an animated GIF. A clip needs real frames, so no
     -skip_frame, and a bigger slice of the segment than one keyframe."""
+    # -sn -dn: a broadcast TS often carries teletext or data tracks; mapped into
+    # the WebM by default they make ffmpeg fail with "Invalid argument".
     if "libvpx-vp9" in streams.encoders():
-        out = ["-t", str(PEEK_SECONDS), "-an", "-vf", _PEEK_VF, "-c:v", "libvpx-vp9",
+        out = ["-t", str(PEEK_SECONDS), "-an", "-sn", "-dn", "-vf", _PEEK_VF, "-c:v", "libvpx-vp9",
                "-deadline", "realtime", "-cpu-used", "8", "-crf", "34", "-b:v", "0",
                "-row-mt", "1", "-f", "webm"]
         ext = ".webm"
     else:
-        out = ["-t", str(PEEK_SECONDS), "-an", "-vf", _PEEK_VF, "-loop", "0", "-f", "gif"]
+        out = ["-t", str(PEEK_SECONDS), "-an", "-sn", "-dn", "-vf", _PEEK_VF, "-loop", "0", "-f", "gif"]
         ext = ".gif"
     return Profile(ext, _PROBE, out, 3_000_000, SEGMENT_TIME)
 
@@ -118,6 +125,9 @@ def _decode(in_args: list, out: str, timeout: float, stdin: bytes = None,
     cmd = [_ffmpeg(), "-y", "-loglevel", "error", *in_args, *prof.out, tmp]
     if stdin is None:
         cmd.insert(1, "-nostdin")
+    gate = ENCODE_GATE
+    if gate is not None:
+        gate.acquire()
     try:
         p = subprocess.run(cmd, input=stdin, capture_output=True, timeout=timeout)
         if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
@@ -128,6 +138,8 @@ def _decode(in_args: list, out: str, timeout: float, stdin: bytes = None,
     except subprocess.TimeoutExpired:
         return False, "ffmpeg timed out"
     finally:
+        if gate is not None:
+            gate.release()
         if os.path.exists(tmp):
             os.remove(tmp)
 
@@ -215,7 +227,35 @@ def grab(url: str, timeout: float = TIMEOUT, prof: Profile = STILL, out: str = N
     return {"ok": False, "kind": kind, "note": err2 or err or "ffmpeg produced no frame"}
 
 
+def _last_frame(clip: str, out: str) -> bool:
+    """Write the clip's last frame as the channel's still thumbnail: it is the
+    newest picture we have of the channel. Cheap (a few decoded frames)."""
+    tmp = out + ".tmp.jpg"
+    # Every frame is written to the same file (-update 1), so the last one
+    # wins: seeking from the end (-sseof) finds nothing in a realtime VP9 clip
+    # with a single keyframe. A 3 s / 160 px clip is a few dozen tiny JPEGs.
+    # -strict unofficial: some clips carry limited-range YUV, which the mjpeg
+    # encoder otherwise refuses ("Non full-range YUV is non-standard").
+    cmd = [_ffmpeg(), "-nostdin", "-y", "-loglevel", "error", "-i", clip,
+           "-vf", "scale=160:-2", "-update", "1", "-q:v", "5", "-strict", "unofficial", tmp]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=10)
+        if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+            os.replace(tmp, out)
+            return True
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return False
+
+
 def peek(url: str, timeout: float = TIMEOUT + 6) -> dict:
     """Grab a PEEK_SECONDS muted clip of `url` to peek_path(url), for the
-    hover preview. Same fast path and fallbacks as grab()."""
-    return grab(url, timeout, _peek_profile(), peek_path(url))
+    hover preview. Same fast path and fallbacks as grab(). A successful clip
+    also refreshes the still thumbnail with its last frame."""
+    r = grab(url, timeout, _peek_profile(), peek_path(url))
+    if r.get("ok"):
+        r["thumb"] = _last_frame(peek_path(url), thumb_path(url))
+    return r

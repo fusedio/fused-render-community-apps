@@ -146,8 +146,83 @@ def test_peek():
                   headers={"Content-Type": "application/json"})
         j = json.loads(c.getresponse().read())
         assert j["cached"] == 2 and j["queued"] == 0, j
+        # A remembered no-signal failure is not retried by a wave.
+        c = http.client.HTTPConnection("127.0.0.1", px.port, timeout=40)
+        c.request("POST", "/peek/prefetch", body=json.dumps({"urls": [up.url("/page.html")]}),
+                  headers={"Content-Type": "application/json"})
+        j = json.loads(c.getresponse().read())
+        assert j["failed"] == 1 and j["queued"] == 0, j
+        # The clip's last frame became the still thumbnail.
+        r, body, _ = px.get("/thumb?url=" + q(up.url("/master.m3u8")))
+        assert r.status == 200 and r.getheader("Content-Type") == "image/jpeg" and body[:2] == b"\xff\xd8", r.status
+        r, body, _ = px.get("/thumb?url=" + q(up.url("/page.html")))
+        assert r.status == 404
         r, body, _ = px.get("/peek?url=nonsense")
         assert r.status == 400
+        # Peeks score channels like a signal check: a clip is a success, a
+        # non-stream a failure (folded into health.parquet a few seconds later).
+        import healthcheck
+        recs = {}
+        for _ in range(20):
+            recs = healthcheck._load_records()
+            if up.url("/master.m3u8") in recs and up.url("/page.html") in recs:
+                break
+            time.sleep(0.5)
+        assert recs[up.url("/master.m3u8")]["responsive_now"] is True, recs.get(up.url("/master.m3u8"))
+        bad = recs[up.url("/page.html")]
+        assert bad["fails"] == 1 and bad["kind"] == "html" and "web page" in bad["last_error"], bad
+
+
+def test_peek_hover_jumps_the_queue():
+    """A hovered row never waits behind a prefetch wave: with every worker
+    busy on slow urls and the wanted clip still queued, /peek is answered on
+    the express lane within a couple of seconds (a queued grab would wait
+    for a worker, at least FETCH_TIMEOUT away)."""
+    with Upstream() as up, Proxy() as px:
+        slow = [up.url(f"/hang?i={i}") for i in range(24)]
+        want = up.url("/master.m3u8?hover=1")
+        c = http.client.HTTPConnection("127.0.0.1", px.port, timeout=40)
+        c.request("POST", "/peek/prefetch", body=json.dumps({"urls": slow + [want]}),
+                  headers={"Content-Type": "application/json"})
+        j = json.loads(c.getresponse().read())
+        assert j["queued"] == 25, j
+        t0 = time.time()
+        r, body, _ = px.get("/peek?url=" + q(want))
+        took = time.time() - t0
+        assert r.status == 200 and len(body) > 1000, (r.status, body[:80])
+        assert took < 4, f"the hovered row waited behind the wave: {took:.1f}s"
+        # The wave itself is untouched: the slow urls are still pending or failing.
+        c = http.client.HTTPConnection("127.0.0.1", px.port, timeout=40)
+        c.request("POST", "/peek/status", body=json.dumps({"urls": [want, slow[0]]}),
+                  headers={"Content-Type": "application/json"})
+        st = json.loads(c.getresponse().read())
+        assert st[want]["state"] == "ok" and st[slow[0]]["state"] in ("pending", "fail"), st
+
+
+def test_peek_stale_clip_is_served_while_regrabbed():
+    """A clip older than PEEK_TTL is served at once with X-Peek-Stale: 1 (the
+    popup keeps playing it), its regrab starts in the background, and the
+    next request gets the fresh clip without the header."""
+    import thumbnails  # the same cache dir as the in-process proxy
+    with Upstream() as up, Proxy() as px:
+        url = up.url("/master.m3u8?stale=1")
+        r, body, _ = px.get("/peek?url=" + q(url))
+        assert r.status == 200 and r.getheader("X-Peek-Stale") is None, r.status
+        path = thumbnails.peek_path(url)
+        old = time.time() - 600
+        os.utime(path, (old, old))
+        t0 = time.time()
+        r, body2, _ = px.get("/peek?url=" + q(url))
+        assert r.status == 200 and r.getheader("X-Peek-Stale") == "1", (r.status, r.getheader("X-Peek-Stale"))
+        assert int(r.getheader("X-Peek-Age")) >= 590 and body2 == body, r.getheader("X-Peek-Age")
+        assert time.time() - t0 < 2, "a stale clip must be served without waiting for the regrab"
+        for _ in range(60):
+            if os.path.getmtime(path) > old + 1:
+                break
+            time.sleep(0.5)
+        assert os.path.getmtime(path) > old + 1, "the regrab never replaced the stale clip"
+        r, body3, _ = px.get("/peek?url=" + q(url))
+        assert r.status == 200 and r.getheader("X-Peek-Stale") is None and int(r.getheader("X-Peek-Age")) < 60
 
 
 def _poll(px, bid, want, limit=35):

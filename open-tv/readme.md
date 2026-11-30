@@ -34,11 +34,23 @@ actually on before you click.
    have never once responded) and shows them in the list.
 6. **Hover a channel** to see a 3-second muted clip of what it is showing
    right now, in a popup beside the list. Whenever scrolling settles, the
-   rows on screen are grabbed in the background (20 at a time, about 5 s
-   for a screenful), then the next 10 below and above the view; if the view
-   stays put for a second, a further 20 each way. So hovering a row that
-   has been visible for a moment is instant; a row still being fetched shows its thumbnail first and
-   swaps in the clip. Clips stay fresh for 5 minutes.
+   rows on screen are grabbed in the background (up to 48 grabs wait on
+   their servers at once, 8 ffmpeg encodes at a time), then the next 10
+   below the view and the 10 above it; if the view stays put for a second,
+   a further 20 each way. Rows whose clip is still fresh are skipped, so
+   scrolling on only fetches what is new. Hovering a row that has been
+   visible for a moment is instant; a row still being fetched shows its
+   thumbnail with a spinner and swaps in the clip, and its grab jumps ahead
+   of the background wave. While a channel plays through the ffmpeg bridge,
+   only the rows on screen are prefetched, four at a time. Clips stay fresh
+   for 5 minutes. Each clip's last frame also becomes the row's thumbnail,
+   so the grid always shows the newest picture of a channel. Peeks score
+   channels like the signal check does: a clip counts as a success, anything
+   else (a dead host, a non-stream, a timeout, nothing decodable) as a
+   failure. A channel whose peek failed sinks to the bottom of the list by
+   itself; nothing else moves, and the health dots update in place once the
+   proxy has written the stats. A channel found dead is left alone for 15
+   minutes (5 for other failures) instead of being retried on every scroll.
 
 Both background jobs run in a detached worker process, so you can keep
 watching — or close the page — while they finish, and cancel at any time.

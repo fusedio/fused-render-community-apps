@@ -379,20 +379,95 @@ def stop_all_bridges():
 
 # -------------------------------------------------------------- hover peeks
 # A short muted clip per channel for the hover popup. The page prefetches the
-# rows on screen (POST /peek/prefetch) in waves of PEEK_WORKERS; /peek?url=
-# then serves the clip from disk, or joins the in-flight grab for that url.
+# rows on screen (POST /peek/prefetch) in waves: up to PEEK_WORKERS grabs wait
+# on their servers at once while at most PEEK_ENCODERS ffmpeg encodes run;
+# /peek?url= then serves the clip from disk, or joins the in-flight grab.
 # A newer prefetch supersedes the queued (not yet started) grabs of an older
 # one, so scrolling away wastes nothing that has not already begun.
 
-PEEK_WORKERS = 20
+PEEK_WORKERS = 48                # grabs in flight at once: nearly all of that time is waiting on a server
+PEEK_ENCODERS = 8                # ffmpeg encodes at once: the CPU part, kept to about the core count
+PEEK_EXPRESS = 4                 # hovered rows: grabs that never wait behind a prefetch wave
+PEEK_BRIDGE_WORKERS = 4          # prefetch grabs running at once while a bridge transcodes
 PEEK_TTL = 300                   # seconds a clip stays fresh
+PEEK_FAIL_TTL = 900              # seconds a no-signal failure (dead host, not a stream) is remembered
 PEEK_WAIT = 40                   # seconds /peek waits for a grab
 
 _peek_pool = None
-_peek_lock = threading.Lock()
+_peek_lock = threading.RLock()   # re-entrant: a cancelled future runs its done-callback on the spot
 _peek_inflight = {}              # url -> {"fut": Future, "gen": int | None}
 _peek_fails = {}                 # url -> (result, time) of the last failed grab
+_peek_meta = {}                  # url -> {"name", "group"} as the page sent them, for health records
 _peek_gen = 0                    # bumped by every prefetch wave
+
+# Peek results feed health.parquet like a signal check would: a clip means the
+# channel answered; a dead host, a non-stream, a timeout or a stream nothing
+# could be decoded from means it did not. Writes are batched a few seconds
+# apart on one thread so a wave costs one parquet rewrite, not fifty.
+_health_lock = threading.Lock()
+_health_queue = []               # (channel, result) pairs waiting to be folded in
+_health_rev = 0                  # bumped after every flush; the page watches it
+_health_thread = None
+
+
+def _no_signal(r: dict) -> bool:
+    kind = r.get("kind") or ""
+    return kind == "dead" or (kind != "" and kind not in streams.ALIVE_KINDS)
+
+
+def _health_note(url: str, r: dict):
+    global _health_thread
+    if r.get("skipped"):
+        return
+    meta = _peek_meta.get(url) or {}
+    ch = {"url": url, "name": meta.get("name", ""), "group": meta.get("group", "")}
+    with _health_lock:
+        _health_queue.append((ch, r))
+        if _health_thread is None:
+            _health_thread = threading.Thread(target=_health_flusher, name="peek-health", daemon=True)
+            _health_thread.start()
+
+
+def _health_flusher():
+    global _health_rev
+    try:
+        import healthcheck
+    except Exception as e:  # no pyarrow here: peeks simply don't score
+        log(f"peek health recording off: {type(e).__name__}: {e}")
+        return
+    while True:
+        time.sleep(3)
+        with _health_lock:
+            batch, _health_queue[:] = _health_queue[:], []
+        if not batch:
+            continue
+        try:
+            healthcheck.update_records(batch)
+            with _health_lock:
+                _health_rev += 1
+        except Exception as e:
+            log(f"peek health record failed: {type(e).__name__}: {e}")
+
+
+def _fail_ttl(r: dict) -> float:
+    return PEEK_FAIL_TTL if _no_signal(r) else PEEK_TTL
+
+
+def peek_failed(url: str):
+    """The remembered failure for url if it is still within its TTL."""
+    with _peek_lock:
+        fail = _peek_fails.get(url)
+    if fail and time.time() - fail[1] < _fail_ttl(fail[0]):
+        return fail[0]
+    return None
+_peek_express = threading.BoundedSemaphore(PEEK_EXPRESS)
+_peek_bridge_gate = threading.BoundedSemaphore(PEEK_BRIDGE_WORKERS)
+thumbnails.ENCODE_GATE = threading.BoundedSemaphore(PEEK_ENCODERS)
+
+
+def _bridge_running() -> bool:
+    with _bridges_lock:
+        return any(b.running for b in BRIDGES.values())
 
 
 def peek_fresh(url: str):
@@ -413,22 +488,64 @@ def _peek_run(url: str, entry: dict):
         return {"ok": False, "skipped": True, "note": "superseded"}
     if peek_fresh(url):
         return {"ok": True, "note": "cached"}
+    # While a bridge transcodes the playing channel, prefetch grabs run a few at
+    # a time so its ffmpeg keeps its CPU; a hovered row (gen None) is not held.
+    gate = _peek_bridge_gate if gen is not None and _bridge_running() else None
+    if gate is not None:
+        gate.acquire()
     try:
-        r = thumbnails.peek(url)
-    except Exception as e:  # missing ffmpeg
-        r = {"ok": False, "note": str(e)[:200]}
+        try:
+            r = thumbnails.peek(url)
+        except Exception as e:  # missing ffmpeg
+            r = {"ok": False, "note": str(e)[:200]}
+    finally:
+        if gate is not None:
+            gate.release()
     log(f"peek {'ok' if r.get('ok') else 'FAIL'} {r.get('kind', '?')} {r.get('note', '')} {url}")
     with _peek_lock:
         if r.get("ok"):
             _peek_fails.pop(url, None)
         else:
             _peek_fails[url] = (r, time.time())
+    _health_note(url, r)
     return r
+
+
+def _peek_register(url: str, entry: dict, fut):
+    """Track fut as url's one in-flight grab until it finishes (lock held)."""
+    entry["fut"] = fut
+    _peek_inflight[url] = entry
+
+    def _done(f, url=url, entry=entry):
+        with _peek_lock:
+            if _peek_inflight.get(url) is entry:
+                del _peek_inflight[url]
+    fut.add_done_callback(_done)
+
+
+def _peek_express_submit(url: str):
+    """Grab url on its own thread, at most PEEK_EXPRESS at once: a hovered row
+    is answered ahead of whatever a prefetch wave has queued (lock held)."""
+    from concurrent.futures import Future
+    entry = {"gen": None}
+    fut = Future()
+    _peek_register(url, entry, fut)
+
+    def run():
+        with _peek_express:
+            try:
+                fut.set_result(_peek_run(url, entry))
+            except BaseException as e:
+                fut.set_exception(e)
+    threading.Thread(target=run, name="peek-express", daemon=True).start()
+    return fut
 
 
 def peek_submit(url: str, gen=None):
     """Future for url's clip; one grab per url at a time. gen=None means a
-    direct request that must run even after a newer prefetch wave."""
+    direct request (a hovered row): it joins a grab that is already running,
+    but a grab still waiting in the pool's queue is cancelled and redone on
+    the express lane, so the popup never waits behind a prefetch wave."""
     global _peek_pool
     with _peek_lock:
         if _peek_pool is None:
@@ -436,40 +553,59 @@ def peek_submit(url: str, gen=None):
             _peek_pool = ThreadPoolExecutor(PEEK_WORKERS, thread_name_prefix="peek")
         entry = _peek_inflight.get(url)
         if entry is not None:
-            # Still queued or running: carry it into this wave (or pin it,
-            # for a direct request) instead of letting it skip itself.
-            if gen is None or entry["gen"] is not None:
-                entry["gen"] = gen
-            return entry["fut"]
+            if gen is not None:
+                # Prefetch: carry a queued grab into this wave; a pinned direct
+                # request stays pinned.
+                if entry["gen"] is not None:
+                    entry["gen"] = gen
+                return entry["fut"]
+            if entry["fut"].running() or not entry["fut"].cancel():
+                entry["gen"] = None
+                return entry["fut"]
+            # cancelled before it started: its done-callback already freed the slot
+        if gen is None:
+            return _peek_express_submit(url)
         entry = {"gen": gen}
-        entry["fut"] = fut = _peek_pool.submit(_peek_run, url, entry)
-        _peek_inflight[url] = entry
-
-        def _done(f, url=url, entry=entry):
-            with _peek_lock:
-                if _peek_inflight.get(url) is entry:
-                    del _peek_inflight[url]
-        fut.add_done_callback(_done)
+        fut = _peek_pool.submit(_peek_run, url, entry)
+        _peek_register(url, entry, fut)
         return fut
 
 
-def peek_prefetch(urls: list, extend: bool = False) -> dict:
+def peek_prefetch(urls: list, extend: bool = False, meta: dict = None) -> dict:
     """Queue clips for the rows on screen. A new wave supersedes the queued
     grabs of the previous one; extend=True adds to the current wave instead
-    (the page's second, wider ring after the view has stayed put)."""
+    (the page's second, wider ring after the view has stayed put). A url
+    whose last failure is still remembered is not retried (counted as
+    failed); meta maps url -> {name, group} for the health record."""
     global _peek_gen
+    if meta:
+        with _peek_lock:
+            for url, m in meta.items():
+                if isinstance(m, dict):
+                    _peek_meta[url] = {"name": str(m.get("name", ""))[:200],
+                                       "group": str(m.get("group", ""))[:200]}
     with _peek_lock:
         if not extend:
             _peek_gen += 1
+            # Pull the previous wave's grabs that have not started out of the
+            # pool's FIFO queue: the ones this wave names go back in below, in
+            # this wave's order (rows on screen first), instead of waiting
+            # behind leftovers; the rest are dropped now rather than when
+            # they would have started. A hovered row (gen None) is left alone.
+            for url, entry in list(_peek_inflight.items()):
+                if entry["gen"] is not None and not entry["fut"].running():
+                    entry["fut"].cancel()  # its done-callback frees the slot
         gen = _peek_gen
-    cached = queued = 0
+    cached = queued = failed = 0
     for url in urls[:PEEK_WORKERS * 3]:
         if peek_fresh(url):
             cached += 1
+        elif peek_failed(url):
+            failed += 1
         else:
             peek_submit(url, gen)
             queued += 1
-    return {"queued": queued, "cached": cached, "gen": gen}
+    return {"queued": queued, "cached": cached, "failed": failed, "gen": gen}
 
 
 def peek_status(urls: list) -> dict:
@@ -483,11 +619,11 @@ def peek_status(urls: list) -> dict:
             continue
         with _peek_lock:
             inflight = url in _peek_inflight
-            fail = _peek_fails.get(url)
+        fail = None if inflight else peek_failed(url)
         if inflight:
             out[url] = {"state": "pending"}
-        elif fail and now - fail[1] < PEEK_TTL:
-            out[url] = {"state": "fail", "kind": fail[0].get("kind", ""), "note": fail[0].get("note", "")}
+        elif fail:
+            out[url] = {"state": "fail", "kind": fail.get("kind", ""), "note": fail.get("note", "")}
         else:
             out[url] = {"state": "none"}
     return out
@@ -527,7 +663,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
         self.send_header("Access-Control-Expose-Headers",
-                         "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Peek-Age")
+                         "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Peek-Age, X-Peek-Stale, X-Health-Rev")
 
     def _send(self, status, body: bytes, ctype="text/plain; charset=utf-8", extra=None):
         self.send_response(status)
@@ -570,6 +706,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._bridge_file(path)
             elif path == "/peek":
                 self._peek(qs)
+            elif path == "/thumb":
+                self._thumb(qs)
             elif path in ("/", "/health"):
                 self._json(200, {"ok": True, "pid": os.getpid(),
                                  "bridges": len([b for b in BRIDGES.values() if b.running])})
@@ -597,9 +735,13 @@ class Handler(BaseHTTPRequestHandler):
                     req, urls = {}, []
                 urls = [u for u in urls if isinstance(u, str) and u.startswith(("http://", "https://"))]
                 if path == "/peek/prefetch":
-                    self._json(200, peek_prefetch(urls, bool(req.get("extend"))))
+                    meta = req.get("meta") if isinstance(req.get("meta"), dict) else None
+                    self._json(200, peek_prefetch(urls, bool(req.get("extend")), meta))
                 else:
-                    self._json(200, peek_status(urls[:200]))
+                    with _health_lock:
+                        rev = _health_rev
+                    self._send(200, json.dumps(peek_status(urls[:200])).encode(), "application/json",
+                               {"X-Health-Rev": str(rev)})
             else:
                 self._json(404, {"error": "not found"})
         except (BrokenPipeError, ConnectionResetError):
@@ -617,19 +759,53 @@ class Handler(BaseHTTPRequestHandler):
         url = _url_param(qs)
         if not url:
             return self._json(400, {"error": "bad url"})
-        try:
-            r = peek_result(url)
-        except Exception as e:  # concurrent.futures.TimeoutError
-            return self._json(504, {"ok": False, "note": "peek timed out"})
         path = peek_fresh(url)
-        if not r.get("ok") or not path:
-            return self._json(404, {"ok": False, "kind": r.get("kind", ""),
-                                    "note": r.get("note", "no clip")})
+        if path is None:
+            # A dead host is not retried on every hover: its remembered
+            # failure is the answer until PEEK_FAIL_TTL has passed.
+            fail = peek_failed(url)
+            if fail and _no_signal(fail):
+                return self._json(404, {"ok": False, "kind": fail.get("kind", ""),
+                                        "note": fail.get("note", "no clip")})
+            # A stale clip is served at once (X-Peek-Stale: 1) while its regrab
+            # starts on the express lane, so the popup keeps playing the old
+            # clip under a spinner; the page polls /peek/status for the new one.
+            stale = thumbnails.peek_path(url)
+            if os.path.exists(stale):
+                peek_submit(url)
+                return self._send_clip(stale, stale=True)
+            try:
+                r = peek_result(url)
+            except Exception as e:  # concurrent.futures.TimeoutError
+                return self._json(504, {"ok": False, "note": "peek timed out"})
+            path = peek_fresh(url)
+            if not r.get("ok") or not path:
+                return self._json(404, {"ok": False, "kind": r.get("kind", ""),
+                                        "note": r.get("note", "no clip")})
+        self._send_clip(path)
+
+    def _thumb(self, qs):
+        """The channel's still thumbnail (refreshed with each clip's last frame)."""
+        url = _url_param(qs)
+        if not url:
+            return self._json(400, {"error": "bad url"})
+        path = thumbnails.thumb_path(url)
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            return self._json(404, {"error": "no thumbnail"})
+        self._send(200, data, "image/jpeg", {"Cache-Control": "no-store"})
+
+    def _send_clip(self, path: str, stale: bool = False):
         with open(path, "rb") as f:
             data = f.read()
         ctype = "video/webm" if path.endswith(".webm") else "image/gif"
         age = max(0, int(time.time() - os.path.getmtime(path)))
-        self._send(200, data, ctype, {"Cache-Control": "no-store", "X-Peek-Age": str(age)})
+        hdrs = {"Cache-Control": "no-store", "X-Peek-Age": str(age)}
+        if stale:
+            hdrs["X-Peek-Stale"] = "1"
+        self._send(200, data, ctype, hdrs)
 
     # /proxy ---------------------------------------------------------------
 

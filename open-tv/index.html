@@ -49,7 +49,9 @@
     outline: none;
   }
   #count { font-size: 12px; color: #9aa0a6; margin-top: 6px; }
-  #list { flex: 1; overflow-y: auto; }
+  /* overflow-anchor off: demoteRow compensates the scroll position itself when
+     a row above the view moves to the end; the browser must not do it too. */
+  #list { flex: 1; overflow-y: auto; overflow-anchor: none; }
   .channel {
     display: flex;
     align-items: center;
@@ -213,6 +215,7 @@
   }
   #peek.on { display: block; }
   #peek .frame {
+    position: relative;
     width: 400px;
     height: 225px;
     background: #0d0e10;
@@ -220,6 +223,22 @@
     align-items: center;
     justify-content: center;
   }
+  /* Same spinner as the row's, bigger, over the still frame while the clip is on its way. */
+  #peek .frame .spin {
+    display: none;
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 36px;
+    height: 36px;
+    margin: -18px 0 0 -18px;
+    border-radius: 50%;
+    border: 3px solid rgba(255, 255, 255, 0.28);
+    border-top-color: #5b9dff;
+    box-shadow: 0 0 0 6px rgba(13, 14, 16, 0.6);
+    animation: peekspin 0.8s linear infinite;
+  }
+  #peek.pending .frame .spin { display: block; }
   #peek video, #peek img { width: 400px; height: 225px; object-fit: contain; display: none; }
   #peek video.on, #peek img.on { display: block; }
   #peek .cap {
@@ -256,7 +275,7 @@
     </div>
   </div>
   <div id="peek">
-    <div class="frame"><video muted autoplay loop playsinline></video><img alt=""></div>
+    <div class="frame"><video muted autoplay loop playsinline></video><img alt=""><div class="spin"></div></div>
     <div class="cap"><span class="n"></span><span class="s"></span></div>
   </div>
 
@@ -679,7 +698,9 @@
         .sort((a, b) => {
           const fa = favSet.has(a.url), fb = favSet.has(b.url);
           if (fa !== fb) return fa ? -1 : 1; // favorites first
-          const ra = healthMap.get(a.url), rb = healthMap.get(b.url);
+          // Sort by the stats as of the last page load or signal check: peek
+          // results update dots and sink dead rows, but never reshuffle the list.
+          const ra = sortHealth.get(a.url), rb = sortHealth.get(b.url);
           const ka = ra ? ra.fail_pct : -1, kb = rb ? rb.fail_pct : -1;
           if (ka !== kb) return ka - kb; // healthy first, worst failures last
           if (ra && rb && ra.fails !== rb.fails) return ra.fails - rb.fails;
@@ -688,6 +709,8 @@
       countEl.textContent = q
         ? `${shown.length} / ${channels.length} channels`
         : "";
+      if (peekRow) peekLeave(peekRow);  // rows are rebuilt: the popup's row goes away
+      const scrollTop = listEl.scrollTop;
       listEl.innerHTML = "";
       const frag = document.createDocumentFragment();
       for (const ch of shown) {
@@ -720,7 +743,8 @@
         const spin = document.createElement("div");
         spin.className = "spin";
         row.appendChild(spin);
-        if (peekMap.get(ch.url)?.state === "pending") row.classList.add("peeking");
+        const pk = peekMap.get(ch.url);
+        if (pk?.state === "pending" && !pk.prev) row.classList.add("peeking");
         const star = document.createElement("div");
         star.className = "star" + (favSet.has(ch.url) ? " faved" : "");
         star.textContent = favSet.has(ch.url) ? "★" : "☆";
@@ -739,26 +763,7 @@
           else render(searchEl.value);
         });
         row.appendChild(star);
-        if (rec) {
-          const wrap = document.createElement("div");
-          wrap.className = "dot-wrap";
-          const dot = document.createElement("div");
-          const okRate = 100 * (rec.tries - rec.fails) / rec.tries;
-          const cls = okRate >= 100 ? "up"
-            : okRate >= 75 ? "wasabi"
-            : okRate >= 50 ? "yellow"
-            : okRate >= 25 ? "orange"
-            : "down";
-          dot.className = "dot " + cls;
-          const tip = document.createElement("div");
-          tip.className = "tip";
-          let text = `${rec.tries - rec.fails}/${rec.tries} checks OK`;
-          if (rec.kind && KIND_LABEL[rec.kind]) text += ` · ${KIND_LABEL[rec.kind]}`;
-          if (!rec.responsive_now && rec.last_error) text += ` · ${rec.last_error}`;
-          tip.textContent = text;
-          wrap.append(dot, tip);
-          row.appendChild(wrap);
-        }
+        if (rec) row.appendChild(healthDot(rec));
         row.addEventListener("click", () => play(ch, row));
         row.dataset.url = ch.url;
         row.addEventListener("mouseenter", () => peekHover(ch, row));
@@ -766,7 +771,54 @@
         frag.appendChild(row);
       }
       listEl.appendChild(frag);
+      listEl.scrollTop = scrollTop;  // a re-sort (health refresh) must not jump the view
       schedulePeekPrefetch();
+    }
+
+    // The health dot with its tooltip for one record.
+    function healthDot(rec) {
+      const wrap = document.createElement("div");
+      wrap.className = "dot-wrap";
+      const dot = document.createElement("div");
+      const okRate = 100 * (rec.tries - rec.fails) / rec.tries;
+      const cls = okRate >= 100 ? "up"
+        : okRate >= 75 ? "wasabi"
+        : okRate >= 50 ? "yellow"
+        : okRate >= 25 ? "orange"
+        : "down";
+      dot.className = "dot " + cls;
+      const tip = document.createElement("div");
+      tip.className = "tip";
+      let text = `${rec.tries - rec.fails}/${rec.tries} checks OK`;
+      if (rec.kind && KIND_LABEL[rec.kind]) text += ` · ${KIND_LABEL[rec.kind]}`;
+      if (!rec.responsive_now && rec.last_error) text += ` · ${rec.last_error}`;
+      tip.textContent = text;
+      wrap.append(dot, tip);
+      return wrap;
+    }
+
+    // Replace a row's dot in place (peek results), without re-sorting anything.
+    function updateRowHealth(url) {
+      const row = listEl.querySelector(`.channel[data-url="${CSS.escape(url)}"]`);
+      const rec = healthMap.get(url);
+      if (!row || !rec) return;
+      const old = row.querySelector(".dot-wrap");
+      const fresh = healthDot(rec);
+      if (old) old.replaceWith(fresh); else row.appendChild(fresh);
+    }
+
+    // A channel whose peek failed (no signal, a timeout, nothing decodable)
+    // sinks to the bottom of the list on its own; every other row stays
+    // exactly where it is. Favorites stay put, and the row under the cursor
+    // moves once the cursor leaves it.
+    function demoteRow(url) {
+      const row = listEl.querySelector(`.channel[data-url="${CSS.escape(url)}"]`);
+      if (!row || favSet.has(url) || row === listEl.lastElementChild) return;
+      if (peekRow === row) { row.dataset.demote = "1"; return; }
+      const above = row.getBoundingClientRect().bottom <= listEl.getBoundingClientRect().top;
+      const h = row.offsetHeight;
+      listEl.appendChild(row);
+      if (above) listEl.scrollTop -= h;  // the view must not shift when a row above it leaves
     }
 
     searchEl.addEventListener("input", () => render(searchEl.value));
@@ -778,6 +830,7 @@
     // that has been on screen for a few seconds is instant.
 
     const PEEK_TTL = 5 * 60 * 1000;   // matches the proxy's clip freshness
+    const PEEK_FAIL_TTL = 15 * 60 * 1000;  // and how long a no-signal failure is remembered
     const peekEl = document.getElementById("peek");
     const peekVideo = peekEl.querySelector("video");
     const peekImg = peekEl.querySelector("img");
@@ -786,6 +839,7 @@
     const peekMap = new Map();       // url -> {state, src, type, note, t}
     let peekEnabled = true;          // false once the proxy proves unreachable
     let peekRow = null;              // the row whose popup is showing
+    let peekCh = null;               // and its channel
     let peekTimer = null;
     let prefetchTimer = null;
 
@@ -794,11 +848,44 @@
     }
 
     // Entry states: pending (being made), ready (the proxy has it, not yet
-    // downloaded), ok (downloaded, src set), fail (note says why).
+    // downloaded), ok (downloaded, src set), fail (note says why). An entry
+    // that is not ok carries the last clip we had as `prev`, so a refetch
+    // keeps playing the old clip under the spinner.
+    function peekLast(e) {
+      if (!e) return null;
+      if (e.state === "ok" && e.src) return { src: e.src, type: e.type, t: e.t };
+      return e.prev || null;
+    }
     function peekSet(url, entry) {
+      const have = peekMap.get(url);
+      const last = peekLast(have);
+      if (entry.state !== "ok") {
+        if (last && !entry.prev) entry.prev = last;
+      } else if (last && last.src !== entry.src) {
+        URL.revokeObjectURL(last.src);  // a newer clip replaced it
+      }
       peekMap.set(url, entry);
       const row = listEl.querySelector(`.channel[data-url="${CSS.escape(url)}"]`);
-      if (row) row.classList.toggle("peeking", entry.state === "pending");
+      // The row spins only while it has no clip at all; a refresh is silent.
+      if (row) row.classList.toggle("peeking", entry.state === "pending" && !entry.prev);
+      if (entry.state === "ok" || entry.state === "ready") refreshThumb(url, entry.t);
+      if (entry.state === "fail") demoteRow(url);  // no clip for any reason: it sinks
+    }
+
+    // Each clip's last frame becomes the row thumbnail (the newest picture of
+    // the channel). It is swapped in once loaded, so a 404 never blanks a row.
+    const thumbSeen = new Map();  // url -> clip time the row thumbnail reflects
+    function refreshThumb(url, t) {
+      if ((thumbSeen.get(url) || 0) >= t) return;
+      thumbSeen.set(url, t);
+      const src = `${PROXY}/thumb?url=${encodeURIComponent(url)}&t=${t}`;
+      const probe = new Image();
+      probe.onload = () => {
+        thumbMap.set(url, src);
+        const img = listEl.querySelector(`img[data-url="${CSS.escape(url)}"]`);
+        if (img) { img.src = src; img.style.visibility = ""; }
+      };
+      probe.src = src;
     }
 
     async function peekFetch(url) {
@@ -816,18 +903,24 @@
           if (r.ok) {
             const blob = await r.blob();
             const age = Number(r.headers.get("X-Peek-Age") || 0) * 1000;
-            Object.assign(entry, { state: "ok", src: URL.createObjectURL(blob),
-                                   type: r.headers.get("Content-Type") || "", t: Date.now() - age });
+            const clip = { src: URL.createObjectURL(blob), type: r.headers.get("Content-Type") || "", t: Date.now() - age };
+            if (r.headers.get("X-Peek-Stale") === "1") {
+              // The proxy is regrabbing it: keep the old clip playing meanwhile.
+              Object.assign(entry, { state: "pending", t: Date.now(), prev: clip, prefetched: true });
+            } else {
+              Object.assign(entry, { state: "ok", ...clip });
+            }
           } else {
-            let note = `HTTP ${r.status}`;
-            try { note = (await r.json()).note || note; } catch {}
-            Object.assign(entry, { state: "fail", note, t: Date.now() });
+            let note = `HTTP ${r.status}`, kind = "";
+            try { const j = await r.json(); note = j.note || note; kind = j.kind || ""; } catch {}
+            Object.assign(entry, { state: "fail", note, kind, t: Date.now() });
           }
         } catch (e) {
           Object.assign(entry, { state: "fail", note: e.message || "proxy unreachable", t: Date.now() });
         }
         delete entry.p;
         peekSet(url, entry);
+        if (entry.state === "pending") schedulePeekPoll();
         return entry;
       })();
       peekSet(url, entry);
@@ -837,28 +930,68 @@
     // While prefetched rows are pending, ask the proxy which have finished,
     // so each row's spinner stops the moment its clip is ready.
     let peekPollTimer = null;
+
+    // Peeks score channels like a signal check does. Once the proxy has folded
+    // a batch into health.parquet (its revision rides on /peek/status), reload
+    // the stats and refresh the dots in place. Nothing is re-sorted here: a
+    // channel with no signal sinks by itself (demoteRow); the rest stay put.
+    let healthRev = null;
+    let healthRefreshTimer = null;
+    function scheduleHealthRefresh() {
+      clearTimeout(healthRefreshTimer);
+      healthRefreshTimer = setTimeout(async () => {
+        if (polling) { scheduleHealthRefresh(); return; }  // a signal check run owns the stats
+        try {
+          const saved = await fused.runPython("./stats.py", {});
+          const recs = saved.records || saved.unresponsive || [];
+          for (const r of recs) {
+            const old = healthMap.get(r.url);
+            healthMap.set(r.url, r);
+            if (!old || old.tries !== r.tries || old.fails !== r.fails) updateRowHealth(r.url);
+          }
+        } catch (e) { /* keep what we have */ }
+      }, 2000);
+    }
+
     function schedulePeekPoll() {
       if (peekPollTimer) return;
       peekPollTimer = setTimeout(peekPoll, 700);
     }
 
+    // The proxy folds results into the stats a few seconds after the last grab,
+    // so when nothing is pending any more one last status call follows, to
+    // catch that final revision and refresh the dots.
+    let peekPollTail = false;
     async function peekPoll() {
       peekPollTimer = null;
       const urls = [...peekMap].filter(([, e]) => e.state === "pending" && !e.p).map(([u]) => u);
-      if (!urls.length) return;
+      if (!urls.length && !peekPollTail) {
+        peekPollTail = true;
+        peekPollTimer = setTimeout(peekPoll, 4000);
+        return;
+      }
+      peekPollTail = false;
       try {
         const r = await fetch(`${PROXY}/peek/status`, {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ urls }), cache: "no-store",
         });
         const st = await r.json();
+        const rev = Number(r.headers.get("X-Health-Rev") || 0);
+        if (healthRev === null) healthRev = rev;
+        else if (rev !== healthRev) { healthRev = rev; scheduleHealthRefresh(); }
         for (const u of urls) {
           const s = st[u];
           const e = peekMap.get(u);
           if (!s || !e || e.state !== "pending" || e.p) continue;
           if (s.state === "ok") peekSet(u, { state: "ready", t: Date.now() });
-          else if (s.state === "fail") peekSet(u, { state: "fail", note: s.note, t: Date.now() });
+          else if (s.state === "fail") peekSet(u, { state: "fail", note: s.note, kind: s.kind, t: Date.now() });
           else if (s.state === "none") peekSet(u, { state: "none", t: 0 });
+        }
+        // The popup that is open on a row being refetched gets the new clip now.
+        if (peekRow && peekCh && urls.includes(peekCh.url) && peekMap.get(peekCh.url)?.state !== "pending") {
+          const row = peekRow, ch = peekCh;
+          peekFetch(ch.url).then(e => peekShow(e, ch, row));
         }
       } catch (e) { /* proxy hiccup: try again on the next tick */ }
       if ([...peekMap.values()].some(e => e.state === "pending" && !e.p)) schedulePeekPoll();
@@ -879,6 +1012,9 @@
       peekVideo.classList.remove("on");
       peekImg.classList.remove("on");
       peekState.className = "s";
+      // The big spinner only when there is no clip to keep playing meanwhile.
+      peekEl.classList.toggle("pending",
+        entry.state === "pending" && !(entry.prev || peekLast(peekMap.get(ch.url))));
       if (entry.state === "ok") {
         if (entry.type.startsWith("video/")) {
           peekVideo.src = entry.src;
@@ -890,11 +1026,21 @@
         }
         peekState.textContent = `${Math.round((Date.now() - entry.t) / 1000)}s ago`;
       } else {
-        // Still thumbnail while the clip is on its way, or as the fallback.
+        // The last clip we had keeps playing while a new one is made; else the
+        // still thumbnail while the clip is on its way, or as the fallback.
+        const last = entry.prev || peekLast(peekMap.get(ch.url));
         const still = thumbMap.get(ch.url) || ch.thumb;
-        if (still) { peekImg.src = still; peekImg.classList.add("on"); }
+        if (last && last.type.startsWith("video/")) {
+          if (peekVideo.src !== last.src) peekVideo.src = last.src;
+          peekVideo.classList.add("on");
+          peekVideo.play().catch(() => {});
+        } else if (last) {
+          peekImg.src = last.src; peekImg.classList.add("on");
+        } else if (still) {
+          peekImg.src = still; peekImg.classList.add("on");
+        }
         if (entry.state === "pending") {
-          peekState.textContent = "fetching…";
+          peekState.textContent = last ? `refreshing… (${Math.round((Date.now() - last.t) / 1000)}s old)` : "fetching…";
         } else {
           peekState.textContent = entry.note || "no preview";
           peekState.classList.add("err");
@@ -908,12 +1054,13 @@
       if (!peekEnabled) return;
       clearTimeout(peekTimer);
       peekRow = row;
+      peekCh = ch;
       // A short rest before the popup, so sweeping down the list is quiet.
       peekTimer = setTimeout(async () => {
         if (peekRow !== row) return;
         const have = peekMap.get(ch.url);
         const settled = peekFresh(have) && (have.state === "ok" || have.state === "fail");
-        peekShow(settled ? have : { state: "pending" }, ch, row);
+        peekShow(settled ? have : { state: "pending", prev: peekLast(have) }, ch, row);
         const entry = await peekFetch(ch.url);
         peekShow(entry, ch, row);
       }, 150);
@@ -923,7 +1070,9 @@
       clearTimeout(peekTimer);
       if (peekRow !== row) return;
       peekRow = null;
-      peekEl.classList.remove("on");
+      if (row.dataset.demote) { delete row.dataset.demote; demoteRow(row.dataset.url); }
+      peekCh = null;
+      peekEl.classList.remove("on", "pending");
       peekVideo.pause();
       peekVideo.removeAttribute("src");
       peekVideo.load();
@@ -931,14 +1080,16 @@
     }
 
     // Two waves after scrolling settles: at 400 ms the rows on screen (top to
-    // bottom) plus PEEK_AROUND beyond each edge, nearest first; at 1 s, if the
-    // view has not moved, a wider ring out to PEEK_AROUND_2.
+    // bottom) plus PEEK_AROUND below, then above, nearest first; at 1 s, if the
+    // view has not moved, a wider ring out to PEEK_AROUND_2. Rows whose clip is
+    // still fresh are left out, so scrolling on only grabs what is new.
     const PEEK_AROUND = 10;
     const PEEK_AROUND_2 = 30;
     let prefetchTimer2 = null;
 
     // Rows worth a clip, in priority order: the ones on screen top to bottom
-    // (when fromD is 1), then rows fromD..toD below and above, nearest first.
+    // (when fromD is 1), then rows fromD..toD below the view nearest first,
+    // then the same ring above it: people scroll down far more than up.
     function peekTargets(fromD, toD) {
       const list = listEl.getBoundingClientRect();
       const rows = [...listEl.children].filter(r => r.dataset.url);
@@ -954,6 +1105,8 @@
       const out = fromD <= 1 ? rows.slice(first, last + 1).map(r => r.dataset.url) : [];
       for (let d = Math.max(1, fromD); d <= toD; d++) {
         if (last + d < rows.length) out.push(rows[last + d].dataset.url);
+      }
+      for (let d = Math.max(1, fromD); d <= toD; d++) {
         if (first - d >= 0) out.push(rows[first - d].dataset.url);
       }
       return out;
@@ -967,21 +1120,37 @@
     }
 
     async function peekPrefetch(fromD, toD, extend) {
-      if (!peekEnabled || bridgeId) return;  // don't starve a running bridge
+      if (!peekEnabled) return;
+      // While a bridge transcodes the playing channel, only the rows on screen
+      // are warmed (and the proxy runs those a few at a time), so its ffmpeg
+      // keeps its CPU; hovering still fetches any row at once.
+      if (bridgeId) { if (fromD > 1) return; toD = 0; }
+      // A row still pending from an earlier wave is sent again: a new wave on
+      // the proxy keeps only the rows it names, so a row left out is dropped
+      // the moment the view moves — which is exactly what happened to the rows
+      // just below the fold before this.
       const urls = peekTargets(fromD, toD).filter(u => {
         const e = peekMap.get(u);
-        if (!e || e.state === "none") return true;
-        if (e.state === "pending") return Date.now() - e.t > 60 * 1000;
-        return !peekFresh(e);
+        if (e && e.state === "pending") return !e.p;
+        if (e && e.state === "fail") return Date.now() - e.t > PEEK_FAIL_TTL;
+        if (e && e.state !== "none" && peekFresh(e)) return false;
+        // A channel the signal check (or an earlier peek) found dead in the
+        // last 15 min is left alone: retrying it only spins for its timeouts.
+        const rec = healthMap.get(u);
+        if (rec && !rec.responsive_now && rec.last_checked
+            && Date.now() - Date.parse(rec.last_checked) < PEEK_FAIL_TTL) return false;
+        return true;
       });
       if (!urls.length) return;
       const now = Date.now();
       for (const u of urls) peekSet(u, { state: "pending", t: now, prefetched: true });
+      const meta = {};  // names for the health record of a channel never checked before
+      for (const c of channels) if (urls.includes(c.url)) meta[c.url] = { name: c.name, group: c.group };
       try {
         if (!(await proxyUp()) && !(await ensureProxy())) { peekEnabled = false; return; }
         await fetch(`${PROXY}/peek/prefetch`, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ urls, extend }), cache: "no-store",
+          body: JSON.stringify({ urls, extend, meta }), cache: "no-store",
         });
         schedulePeekPoll();
       } catch (e) {
@@ -998,6 +1167,7 @@
     const thumbsBtn = document.getElementById("thumbs-btn");
     const healthSummary = document.getElementById("health-summary");
     const healthMap = new Map(); // url -> record from health.parquet
+    let sortHealth = new Map();  // the records the list order is based on (see render)
     const thumbMap = new Map();  // url -> data URI (from a live run)
 
     // Health % over the channels currently shown (selected category).
@@ -1020,6 +1190,7 @@
     function renderHealth(result) {
       healthMap.clear();
       for (const r of (result.records || result.unresponsive)) healthMap.set(r.url, r);
+      sortHealth = new Map(healthMap);
       updateHealthSummary();
       render(searchEl.value);
     }
