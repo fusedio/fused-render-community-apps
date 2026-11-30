@@ -873,12 +873,26 @@
       peekImg.removeAttribute("src");
     }
 
+    const PEEK_AROUND = 10;  // rows beyond each edge of the view to grab as well
+
+    // Rows worth a clip, in priority order: the ones on screen top to bottom,
+    // then the next PEEK_AROUND below and above the view, nearest first.
     function visibleRows() {
       const list = listEl.getBoundingClientRect();
-      const out = [];
-      for (const row of listEl.children) {
-        const r = row.getBoundingClientRect();
-        if (r.bottom >= list.top && r.top <= list.bottom && row.dataset.url) out.push(row.dataset.url);
+      const rows = [...listEl.children].filter(r => r.dataset.url);
+      let first = -1, last = -1;
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i].getBoundingClientRect();
+        if (r.bottom >= list.top && r.top <= list.bottom) {
+          if (first < 0) first = i;
+          last = i;
+        } else if (first >= 0) break;
+      }
+      if (first < 0) return [];
+      const out = rows.slice(first, last + 1).map(r => r.dataset.url);
+      for (let d = 1; d <= PEEK_AROUND; d++) {
+        if (last + d < rows.length) out.push(rows[last + d].dataset.url);
+        if (first - d >= 0) out.push(rows[first - d].dataset.url);
       }
       return out;
     }
