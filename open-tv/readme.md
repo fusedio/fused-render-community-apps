@@ -117,8 +117,8 @@ Grabs run 24 at a time — the old 128 parallel ffmpeg processes starved each
 other into timeouts.
 
 The hover clips reuse the same path with a different ffmpeg output: up to
-3 MB of the segment, all frames (no keyframe skipping), 3 s at 5 fps and
-480 px wide as a muted VP9 WebM (animated GIF if the ffmpeg build lacks
+3 MB of the segment, all frames (no keyframe skipping), 3 s at the source frame rate (capped at 30) and
+400 px wide as a muted VP9 WebM (animated GIF if the ffmpeg build lacks
 libvpx-vp9). They are made by the proxy daemon: `POST /peek/prefetch` with
 `{"urls": [...]}` queues the rows on screen in a 20-wide pool (a newer wave
 supersedes the queued, not-yet-started grabs of an older one), and

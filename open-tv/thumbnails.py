@@ -62,8 +62,8 @@ STILL = Profile(".jpg", ["-skip_frame", "nokey"] + _PROBE,
                 SEGMENT_CAP, SEGMENT_TIME)
 
 PEEK_SECONDS = 3
-PEEK_FPS = 5
-PEEK_WIDTH = 480
+PEEK_FPS = 30            # cap: a 50/60 fps sports feed is halved, 25 fps is kept
+PEEK_WIDTH = 400
 _PEEK_VF = f"fps={PEEK_FPS},scale={PEEK_WIDTH}:-2"
 
 
