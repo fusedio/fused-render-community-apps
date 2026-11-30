@@ -133,6 +133,13 @@ def test_peek():
         assert r.status == 404 and j["kind"] == "html" and "web page" in j["note"], j
         r, body, _ = px.get("/peek?url=" + q(up.url("/missing.m3u8")))
         assert r.status == 404 and json.loads(body)["note"] == "HTTP 404", body
+        c = http.client.HTTPConnection("127.0.0.1", px.port, timeout=40)
+        c.request("POST", "/peek/status", body=json.dumps({"urls": urls + [up.url("/never")]}),
+                  headers={"Content-Type": "application/json"})
+        st = json.loads(c.getresponse().read())
+        assert st[urls[0]]["state"] == "ok" and st[urls[1]]["state"] == "ok", st
+        assert st[urls[2]]["state"] == "fail" and "web page" in st[urls[2]]["note"], st
+        assert st[up.url("/never")]["state"] == "none" and "ftp://nope" not in st, st
         # Second wave: everything already grabbed is reported cached.
         c = http.client.HTTPConnection("127.0.0.1", px.port, timeout=40)
         c.request("POST", "/peek/prefetch", body=json.dumps({"urls": urls[:2]}),

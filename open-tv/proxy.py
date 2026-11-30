@@ -391,6 +391,7 @@ PEEK_WAIT = 40                   # seconds /peek waits for a grab
 _peek_pool = None
 _peek_lock = threading.Lock()
 _peek_inflight = {}              # url -> {"fut": Future, "gen": int | None}
+_peek_fails = {}                 # url -> (result, time) of the last failed grab
 _peek_gen = 0                    # bumped by every prefetch wave
 
 
@@ -417,6 +418,11 @@ def _peek_run(url: str, entry: dict):
     except Exception as e:  # missing ffmpeg
         r = {"ok": False, "note": str(e)[:200]}
     log(f"peek {'ok' if r.get('ok') else 'FAIL'} {r.get('kind', '?')} {r.get('note', '')} {url}")
+    with _peek_lock:
+        if r.get("ok"):
+            _peek_fails.pop(url, None)
+        else:
+            _peek_fails[url] = (r, time.time())
     return r
 
 
@@ -461,6 +467,27 @@ def peek_prefetch(urls: list) -> dict:
             peek_submit(url, gen)
             queued += 1
     return {"queued": queued, "cached": cached, "gen": gen}
+
+
+def peek_status(urls: list) -> dict:
+    """Per url: ok (fresh clip on disk), pending (queued or running), fail
+    (with kind and note, within PEEK_TTL) or none."""
+    out = {}
+    now = time.time()
+    for url in urls:
+        if peek_fresh(url):
+            out[url] = {"state": "ok"}
+            continue
+        with _peek_lock:
+            inflight = url in _peek_inflight
+            fail = _peek_fails.get(url)
+        if inflight:
+            out[url] = {"state": "pending"}
+        elif fail and now - fail[1] < PEEK_TTL:
+            out[url] = {"state": "fail", "kind": fail[0].get("kind", ""), "note": fail[0].get("note", "")}
+        else:
+            out[url] = {"state": "none"}
+    return out
 
 
 def peek_result(url: str) -> dict:
@@ -559,13 +586,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             n = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(min(n, 1 << 20)) if n else b""
-            if path == "/peek/prefetch":
+            if path in ("/peek/prefetch", "/peek/status"):
                 try:
                     urls = json.loads(body or b"{}").get("urls") or []
                 except (ValueError, AttributeError):
                     urls = []
                 urls = [u for u in urls if isinstance(u, str) and u.startswith(("http://", "https://"))]
-                self._json(200, peek_prefetch(urls))
+                if path == "/peek/prefetch":
+                    self._json(200, peek_prefetch(urls))
+                else:
+                    self._json(200, peek_status(urls[:200]))
             else:
                 self._json(404, {"error": "not found"})
         except (BrokenPipeError, ConnectionResetError):
