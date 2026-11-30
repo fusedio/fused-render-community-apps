@@ -831,6 +831,11 @@
 
     const PEEK_TTL = 5 * 60 * 1000;   // matches the proxy's clip freshness
     const PEEK_FAIL_TTL = 15 * 60 * 1000;  // and how long a no-signal failure is remembered
+    const PEEK_RETRY_TTL = 2 * 60 * 1000;  // any other failure (timeout, nothing decodable)
+    const ALIVE_KINDS = new Set(["hls-master", "hls-media", "ts", "mp4", "dash"]);
+    function noSignal(kind) {  // no host, or not a stream at all
+      return kind === "dead" || (!!kind && !ALIVE_KINDS.has(kind));
+    }
     const peekEl = document.getElementById("peek");
     const peekVideo = peekEl.querySelector("video");
     const peekImg = peekEl.querySelector("img");
@@ -1112,10 +1117,19 @@
       return out;
     }
 
+    // While the list keeps scrolling a wave still goes out every half second,
+    // so a slow continuous scroll has the rows ahead of it warmed too; the
+    // 400 ms settle wave and the 1 s wider ring come on top of that.
+    const PEEK_SCROLL_EVERY = 500;
+    let lastWaveAt = 0;
     function schedulePeekPrefetch() {
       clearTimeout(prefetchTimer);
       clearTimeout(prefetchTimer2);
-      prefetchTimer = setTimeout(() => peekPrefetch(1, PEEK_AROUND, false), 400);
+      if (Date.now() - lastWaveAt > PEEK_SCROLL_EVERY) {
+        lastWaveAt = Date.now();
+        peekPrefetch(1, PEEK_AROUND, false);
+      }
+      prefetchTimer = setTimeout(() => { lastWaveAt = Date.now(); peekPrefetch(1, PEEK_AROUND, false); }, 400);
       prefetchTimer2 = setTimeout(() => peekPrefetch(PEEK_AROUND + 1, PEEK_AROUND_2, true), 1000);
     }
 
@@ -1132,12 +1146,16 @@
       const urls = peekTargets(fromD, toD).filter(u => {
         const e = peekMap.get(u);
         if (e && e.state === "pending") return !e.p;
-        if (e && e.state === "fail") return Date.now() - e.t > PEEK_FAIL_TTL;
+        // A dead host is retried after 15 min, a timeout or decode failure on
+        // a live stream after 2: those often work on the next try.
+        if (e && e.state === "fail") return Date.now() - e.t > (noSignal(e.kind) ? PEEK_FAIL_TTL : PEEK_RETRY_TTL);
         if (e && e.state !== "none" && peekFresh(e)) return false;
-        // A channel the signal check (or an earlier peek) found dead in the
-        // last 15 min is left alone: retrying it only spins for its timeouts.
+        // A channel the signal check (or an earlier peek) found dead — no
+        // host, not a stream — in the last 15 min is left alone: retrying it
+        // only spins for its timeouts. A live stream that merely failed once
+        // is not held back by its record.
         const rec = healthMap.get(u);
-        if (rec && !rec.responsive_now && rec.last_checked
+        if (rec && !rec.responsive_now && noSignal(rec.kind) && rec.last_checked
             && Date.now() - Date.parse(rec.last_checked) < PEEK_FAIL_TTL) return false;
         return true;
       });
@@ -1157,6 +1175,12 @@
         for (const u of urls) if (peekMap.get(u)?.prefetched) peekSet(u, { state: "none", t: 0 });
       }
     }
+
+    // While the page sits still, the view is swept every 5 s: a row left
+    // without a clip (a grab dropped on the proxy, a retry window that just
+    // passed) is picked up without waiting for the next scroll. It extends
+    // the current wave, so nothing queued is cancelled by it.
+    setInterval(() => { if (!document.hidden) peekPrefetch(1, PEEK_AROUND, true); }, 5000);
 
     listEl.addEventListener("scroll", schedulePeekPrefetch, { passive: true });
     window.addEventListener("resize", schedulePeekPrefetch);

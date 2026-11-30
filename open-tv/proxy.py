@@ -391,6 +391,7 @@ PEEK_EXPRESS = 4                 # hovered rows: grabs that never wait behind a 
 PEEK_BRIDGE_WORKERS = 4          # prefetch grabs running at once while a bridge transcodes
 PEEK_TTL = 300                   # seconds a clip stays fresh
 PEEK_FAIL_TTL = 900              # seconds a no-signal failure (dead host, not a stream) is remembered
+PEEK_RETRY_TTL = 120             # seconds any other failure (timeout, nothing decodable) is remembered
 PEEK_WAIT = 40                   # seconds /peek waits for a grab
 
 _peek_pool = None
@@ -450,7 +451,7 @@ def _health_flusher():
 
 
 def _fail_ttl(r: dict) -> float:
-    return PEEK_FAIL_TTL if _no_signal(r) else PEEK_TTL
+    return PEEK_FAIL_TTL if _no_signal(r) else PEEK_RETRY_TTL
 
 
 def peek_failed(url: str):

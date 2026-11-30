@@ -33,8 +33,9 @@ actually on before you click.
 5. **Get thumbnails** grabs one frame per channel (skipping channels that
    have never once responded) and shows them in the list.
 6. **Hover a channel** to see a 3-second muted clip of what it is showing
-   right now, in a popup beside the list. Whenever scrolling settles, the
-   rows on screen are grabbed in the background (up to 48 grabs wait on
+   right now, in a popup beside the list. While you scroll (every half
+   second) and again when scrolling settles, the rows on screen are grabbed
+   in the background (up to 48 grabs wait on
    their servers at once, 8 ffmpeg encodes at a time), then the next 10
    below the view and the 10 above it; if the view stays put for a second,
    a further 20 each way. Rows whose clip is still fresh are skipped, so
@@ -49,8 +50,11 @@ actually on before you click.
    else (a dead host, a non-stream, a timeout, nothing decodable) as a
    failure. A channel whose peek failed sinks to the bottom of the list by
    itself; nothing else moves, and the health dots update in place once the
-   proxy has written the stats. A channel found dead is left alone for 15
-   minutes (5 for other failures) instead of being retried on every scroll.
+   proxy has written the stats. A channel found dead (no host, not a
+   stream) is left alone for 15 minutes instead of being retried on every
+   scroll; a timeout or decode failure on a live stream is retried after 2.
+   While the page sits still the rows in view are swept every 5 s, so a row
+   left without a clip is picked up without another scroll.
 
 Both background jobs run in a detached worker process, so you can keep
 watching — or close the page — while they finish, and cancel at any time.
