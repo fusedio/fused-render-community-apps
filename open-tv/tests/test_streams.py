@@ -115,6 +115,14 @@ def test_fetch_total_deadline():
 def test_ffmpeg_discovery_and_probe():
     ff = streams.find_ffmpeg()
     assert ff and os.path.exists(ff), ff
+    os.environ["OPEN_TV_FFMPEG"] = "/nonexistent/ffmpeg"
+    try:
+        assert streams.find_ffmpeg() is None
+        assert streams.probe_codecs("http://127.0.0.1:1/x")["error"] == "ffmpeg not found"
+        os.environ["OPEN_TV_FFMPEG"] = ff
+        assert streams.find_ffmpeg() == ff
+    finally:
+        del os.environ["OPEN_TV_FFMPEG"]
     with Upstream() as up:
         info = streams.probe_codecs(up.url("/clip.ts"), timeout=20)
         assert info["video"] == "h264" and info["audio"] == "aac", info

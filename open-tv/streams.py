@@ -334,7 +334,12 @@ _FFMPEG_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin
 
 def find_ffmpeg(name: str = "ffmpeg"):
     """Absolute path to ffmpeg (or ffprobe), or None. Looks beyond PATH
-    because the daemon and the detached worker inherit a slim PATH."""
+    because the daemon and the detached worker inherit a slim PATH.
+    OPEN_TV_FFMPEG=/path/to/ffmpeg pins a specific build (a path that is
+    not executable counts as "no ffmpeg")."""
+    override = os.environ.get("OPEN_TV_FFMPEG")
+    if override and name == "ffmpeg":
+        return override if os.access(override, os.X_OK) else None
     exe = shutil.which(name)
     if exe:
         return exe
@@ -377,24 +382,30 @@ def probe_codecs(url: str, timeout: float = 12, ffmpeg: str = None) -> dict:
     return {"video": video, "audio": audio, "error": error}
 
 
-_encoder_cache = {}
+_encoders_cache = {}
 
 
-def h264_encoder(ffmpeg: str = None):
-    """Best H.264 encoder this ffmpeg has: VideoToolbox on macOS, else x264."""
+def encoders(ffmpeg: str = None) -> frozenset:
+    """Names of the encoders this ffmpeg build has (empty if no ffmpeg)."""
     ffmpeg = ffmpeg or find_ffmpeg()
-    if ffmpeg in _encoder_cache:
-        return _encoder_cache[ffmpeg]
-    enc = None
+    if ffmpeg in _encoders_cache:
+        return _encoders_cache[ffmpeg]
+    names = set()
     if ffmpeg:
         try:
             out = subprocess.run([ffmpeg, "-hide_banner", "-encoders"],
                                  capture_output=True, timeout=15).stdout.decode()
-            for cand in ("h264_videotoolbox", "libx264", "h264_nvenc", "h264_qsv"):
-                if re.search(rf"\b{cand}\b", out):
-                    enc = cand
-                    break
+            names = set(re.findall(r"^ [VAS][A-Z.]{5} ([A-Za-z0-9_-]+)", out, re.M))
         except (OSError, subprocess.TimeoutExpired):
             pass
-    _encoder_cache[ffmpeg] = enc
-    return enc
+    _encoders_cache[ffmpeg] = frozenset(names)
+    return _encoders_cache[ffmpeg]
+
+
+def h264_encoder(ffmpeg: str = None):
+    """Best H.264 encoder this ffmpeg has: VideoToolbox on macOS, else x264."""
+    have = encoders(ffmpeg)
+    for cand in ("h264_videotoolbox", "libx264", "h264_nvenc", "h264_qsv"):
+        if cand in have:
+            return cand
+    return None

@@ -3,6 +3,8 @@ import os
 import sys
 import re
 import time
+import ssl
+import urllib.error
 import urllib.request
 
 import paths
@@ -25,6 +27,23 @@ CATEGORIES = ["all", "auto", "animation", "business", "classic", "comedy",
 ATTR_RE = re.compile(r'([a-zA-Z0-9_-]+)="([^"]*)"')
 
 
+def _fetch(url: str, timeout: int = 30) -> bytes:
+    """GET url. The bundled Python ships without a CA bundle, so a verified
+    request can fail with CERTIFICATE_VERIFY_FAILED; retry unverified then
+    (the playlist host is a public static site)."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.URLError as e:
+        if not isinstance(e.reason, ssl.SSLCertVerificationError):
+            raise
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with urllib.request.urlopen(url, timeout=timeout, context=ctx) as resp:
+        return resp.read()
+
+
 def _playlist_path(category: str, refresh: bool) -> str:
     """Cached playlist file. Network is touched only when the cache is
     missing, or when refresh=True and the cache is older than CACHE_TTL."""
@@ -38,8 +57,7 @@ def _playlist_path(category: str, refresh: bool) -> str:
     stale = exists and time.time() - os.path.getmtime(path) >= CACHE_TTL
     if not exists or (refresh and stale):
         try:
-            with urllib.request.urlopen(url, timeout=30) as resp:
-                data = resp.read()
+            data = _fetch(url)
             with open(path, "wb") as f:
                 f.write(data)
         except Exception:

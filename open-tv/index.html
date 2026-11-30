@@ -945,7 +945,7 @@
       const haveHls = await hlsReady;
       caps = playerCaps();
       console.log("[opentv] player caps", JSON.stringify(caps));
-      fused.runPython("./diag.py", { caps: JSON.stringify(caps) }).catch(() => {});
+      const tools = await fused.runPython("./diag.py", { caps: JSON.stringify(caps) }).catch(() => null);
       if (!haveHls && !nativeOk()) {
         setStatus("hls.js failed to load (vendor/hls.min.js missing and no CDN) — streams can't play.", true);
       } else if (!mseOk() && !nativeOk()) {
@@ -953,10 +953,21 @@
       } else if (mseOk() && !(caps.h264 && caps.aac) && !nativeOk()) {
         if (caps.vp9 && caps.opus) {
           bridgeTarget = "vp9";
-          setStatus("This engine can't decode H.264/AAC in its video stack — every stream will be converted to VP9/Opus by ffmpeg (needs ffmpeg, uses CPU, ~5 s to start).");
+          setStatus("This engine can't decode H.264/AAC in its video stack — every stream will be converted to VP9/Opus by ffmpeg (uses CPU, a few seconds to start).");
         } else {
           setStatus("This engine's video stack decodes neither H.264 nor VP9 — streams can't play here.", true);
         }
+      }
+      // Say up front what a missing ffmpeg costs on this engine, instead of per click.
+      if (tools && !tools.ffmpeg) {
+        if (bridgeTarget === "vp9") {
+          setStatus("ffmpeg is required to play anything in this engine (every stream must be converted to VP9). " +
+                    "Install it — macOS: brew install ffmpeg · Debian/Ubuntu: sudo apt install ffmpeg — then reload.", true);
+        } else {
+          setStatus("ffmpeg not found — HLS channels play, but thumbnails and raw-TS / DASH / HEVC channels need it (brew install ffmpeg).");
+        }
+      } else if (tools && bridgeTarget === "vp9" && !(tools.vp9_encoder && tools.opus_encoder)) {
+        setStatus("This engine needs VP9/Opus, but the installed ffmpeg lacks the libvpx-vp9 / libopus encoders — install a full build (brew install ffmpeg).", true);
       }
     }
 

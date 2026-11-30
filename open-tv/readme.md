@@ -120,7 +120,7 @@ other into timeouts.
   `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`. Install with
   `brew install ffmpeg` (macOS) or `sudo apt install ffmpeg` (Debian/Ubuntu).
   If it's missing, the thumbnail job and the bridge stop with a message
-  saying so.
+  saying so. `OPEN_TV_FFMPEG=/path/to/ffmpeg` pins a specific build.
 - **Python with `pyarrow`** for the health-stats parquet file. fused-render
   installs it from `pyproject.toml`.
 - No accounts, credentials, or API keys.

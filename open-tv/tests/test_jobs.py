@@ -75,6 +75,20 @@ def test_probe():
         assert not p["ok"] and p["error"] == "timed out" and time.time() - t0 < healthcheck.TIMEOUT + 3, p
 
 
+def test_diag_reports_ffmpeg():
+    import diag
+    r = diag.main('{"h264": false}')
+    assert r["ok"] and r["ffmpeg"] and r["h264_encoder"] and r["vp9_encoder"] and r["opus_encoder"], r
+    assert json.load(open(diag.PATH)) == {"h264": False}
+    os.environ["OPEN_TV_FFMPEG"] = "/nonexistent/ffmpeg"
+    try:
+        r = diag.main("{}")
+        assert r["ffmpeg"] is None and r["h264_encoder"] is None and not r["vp9_encoder"], r
+    finally:
+        del os.environ["OPEN_TV_FFMPEG"]
+    assert "error" in diag.main("not json")
+
+
 def test_update_records_and_legacy_schema():
     import pyarrow as pa
     import pyarrow.parquet as pq
