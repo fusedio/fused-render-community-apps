@@ -930,11 +930,16 @@
       peekImg.removeAttribute("src");
     }
 
-    const PEEK_AROUND = 10;  // rows beyond each edge of the view to grab as well
+    // Two waves after scrolling settles: at 400 ms the rows on screen (top to
+    // bottom) plus PEEK_AROUND beyond each edge, nearest first; at 1 s, if the
+    // view has not moved, a wider ring out to PEEK_AROUND_2.
+    const PEEK_AROUND = 10;
+    const PEEK_AROUND_2 = 30;
+    let prefetchTimer2 = null;
 
-    // Rows worth a clip, in priority order: the ones on screen top to bottom,
-    // then the next PEEK_AROUND below and above the view, nearest first.
-    function visibleRows() {
+    // Rows worth a clip, in priority order: the ones on screen top to bottom
+    // (when fromD is 1), then rows fromD..toD below and above, nearest first.
+    function peekTargets(fromD, toD) {
       const list = listEl.getBoundingClientRect();
       const rows = [...listEl.children].filter(r => r.dataset.url);
       let first = -1, last = -1;
@@ -946,8 +951,8 @@
         } else if (first >= 0) break;
       }
       if (first < 0) return [];
-      const out = rows.slice(first, last + 1).map(r => r.dataset.url);
-      for (let d = 1; d <= PEEK_AROUND; d++) {
+      const out = fromD <= 1 ? rows.slice(first, last + 1).map(r => r.dataset.url) : [];
+      for (let d = Math.max(1, fromD); d <= toD; d++) {
         if (last + d < rows.length) out.push(rows[last + d].dataset.url);
         if (first - d >= 0) out.push(rows[first - d].dataset.url);
       }
@@ -956,12 +961,14 @@
 
     function schedulePeekPrefetch() {
       clearTimeout(prefetchTimer);
-      prefetchTimer = setTimeout(peekPrefetch, 400);
+      clearTimeout(prefetchTimer2);
+      prefetchTimer = setTimeout(() => peekPrefetch(1, PEEK_AROUND, false), 400);
+      prefetchTimer2 = setTimeout(() => peekPrefetch(PEEK_AROUND + 1, PEEK_AROUND_2, true), 1000);
     }
 
-    async function peekPrefetch() {
+    async function peekPrefetch(fromD, toD, extend) {
       if (!peekEnabled || bridgeId) return;  // don't starve a running bridge
-      const urls = visibleRows().filter(u => {
+      const urls = peekTargets(fromD, toD).filter(u => {
         const e = peekMap.get(u);
         if (!e || e.state === "none") return true;
         if (e.state === "pending") return Date.now() - e.t > 60 * 1000;
@@ -974,7 +981,7 @@
         if (!(await proxyUp()) && !(await ensureProxy())) { peekEnabled = false; return; }
         await fetch(`${PROXY}/peek/prefetch`, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ urls }), cache: "no-store",
+          body: JSON.stringify({ urls, extend }), cache: "no-store",
         });
         schedulePeekPoll();
       } catch (e) {

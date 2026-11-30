@@ -35,8 +35,9 @@ actually on before you click.
 6. **Hover a channel** to see a 3-second muted clip of what it is showing
    right now, in a popup beside the list. Whenever scrolling settles, the
    rows on screen are grabbed in the background (20 at a time, about 5 s
-   for a screenful), then the next 10 below and above the view, so hovering
-   a row that has been visible for a moment is instant; a row still being fetched shows its thumbnail first and
+   for a screenful), then the next 10 below and above the view; if the view
+   stays put for a second, a further 20 each way. So hovering a row that
+   has been visible for a moment is instant; a row still being fetched shows its thumbnail first and
    swaps in the clip. Clips stay fresh for 5 minutes.
 
 Both background jobs run in a detached worker process, so you can keep

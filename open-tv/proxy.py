@@ -453,11 +453,14 @@ def peek_submit(url: str, gen=None):
         return fut
 
 
-def peek_prefetch(urls: list) -> dict:
-    """Queue clips for the rows on screen. Returns counts."""
+def peek_prefetch(urls: list, extend: bool = False) -> dict:
+    """Queue clips for the rows on screen. A new wave supersedes the queued
+    grabs of the previous one; extend=True adds to the current wave instead
+    (the page's second, wider ring after the view has stayed put)."""
     global _peek_gen
     with _peek_lock:
-        _peek_gen += 1
+        if not extend:
+            _peek_gen += 1
         gen = _peek_gen
     cached = queued = 0
     for url in urls[:PEEK_WORKERS * 3]:
@@ -588,12 +591,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(min(n, 1 << 20)) if n else b""
             if path in ("/peek/prefetch", "/peek/status"):
                 try:
-                    urls = json.loads(body or b"{}").get("urls") or []
+                    req = json.loads(body or b"{}")
+                    urls = req.get("urls") or []
                 except (ValueError, AttributeError):
-                    urls = []
+                    req, urls = {}, []
                 urls = [u for u in urls if isinstance(u, str) and u.startswith(("http://", "https://"))]
                 if path == "/peek/prefetch":
-                    self._json(200, peek_prefetch(urls))
+                    self._json(200, peek_prefetch(urls, bool(req.get("extend"))))
                 else:
                     self._json(200, peek_status(urls[:200]))
             else:
